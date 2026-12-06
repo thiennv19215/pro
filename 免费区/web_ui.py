@@ -12,12 +12,14 @@ import os
 import queue
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import webbrowser
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,8 +27,84 @@ from urllib.parse import urlparse
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MUMU_ADB = r"C:\Program Files\Netease\MuMuPlayer\nx_main\adb.exe"
-MUMU_MGR = r"C:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe"
+
+
+def _discover_mumu_dirs():
+    """Tự động dò thư mục cài đặt MuMuPlayer trên mọi ổ đĩa & Registry cho mọi máy Windows."""
+    dirs = []
+    env_mumu = os.environ.get("MUMU_PATH", "").strip()
+    if env_mumu:
+        dirs.append(env_mumu if os.path.isdir(env_mumu) else os.path.dirname(env_mumu))
+
+    # Dò từ Windows Registry (hỗ trợ trường hợp cài sang ổ D:, E:, thư mục tùy chỉnh)
+    if os.name == "nt":
+        try:
+            import winreg
+            reg_roots = [
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            ]
+            for hive, subkey in reg_roots:
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        for i in range(winreg.QueryInfoKey(k)[0]):
+                            try:
+                                sk_name = winreg.EnumKey(k, i)
+                                with winreg.OpenKey(k, sk_name) as sk:
+                                    disp = ""
+                                    try:
+                                        disp = str(winreg.QueryValueEx(sk, "DisplayName")[0])
+                                    except OSError:
+                                        pass
+                                    if "mumu" not in sk_name.lower() and "mumu" not in disp.lower():
+                                        continue
+                                    for val_name in ("InstallLocation", "DisplayIcon", "UninstallString"):
+                                        try:
+                                            raw_v = str(winreg.QueryValueEx(sk, val_name)[0]).strip('" ')
+                                            if not raw_v:
+                                                continue
+                                            base = raw_v if os.path.isdir(raw_v) else os.path.dirname(raw_v)
+                                            for cand in (base, os.path.join(base, "nx_main"), os.path.join(base, "shell"), os.path.dirname(base)):
+                                                if cand and cand not in dirs:
+                                                    dirs.append(cand)
+                                        except OSError:
+                                            pass
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    rel_paths = (
+        r"Program Files\Netease\MuMuPlayer\nx_main",
+        r"Program Files\Netease\MuMuPlayerGlobal\nx_main",
+        r"Program Files\Netease\MuMuPlayer-12.0\nx_main",
+        r"Program Files\Netease\MuMuPlayer-12.0\shell",
+        r"Program Files\Netease\MuMuPlayerGlobal-12.0\nx_main",
+        r"Program Files\Netease\MuMuPlayerGlobal-12.0\shell",
+        r"Program Files\Netease\MuMu Player 12\shell",
+        r"Program Files (x86)\Netease\MuMuPlayer\nx_main",
+    )
+    for drv in ("C:", "D:", "E:", "F:"):
+        for rel in rel_paths:
+            p = os.path.join(drv + "\\", rel)
+            if p not in dirs:
+                dirs.append(p)
+    return dirs
+
+
+def find_mumu_mgr() -> str:
+    for d in _discover_mumu_dirs():
+        mgr = os.path.join(d, "MuMuManager.exe")
+        if os.path.exists(mgr):
+            return mgr
+    return r"C:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe"
+
+
+MUMU_MGR = find_mumu_mgr()
+MUMU_ADB = os.path.join(os.path.dirname(MUMU_MGR), "adb.exe")
 COMMON_PORTS = (
     "16384", "16416", "16448", "16480", "16512", "16544", "16576", "16608",
     "7555", "62001", "21503",
@@ -88,14 +166,10 @@ def _release_device(serial: str):
 
 
 def find_adb():
-    candidates = [
-        os.environ.get("ADB_PATH", ""),
-        MUMU_ADB,
-        r"C:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
-        r"C:\Program Files\Netease\MuMuPlayerGlobal-12.0\shell\adb.exe",
-        "adb.exe",
-        "adb",
-    ]
+    candidates = [os.environ.get("ADB_PATH", ""), MUMU_ADB]
+    for d in _discover_mumu_dirs():
+        candidates.append(os.path.join(d, "adb.exe"))
+    candidates += ["adb.exe", "adb"]
     for c in candidates:
         if not c:
             continue
@@ -1491,6 +1565,7 @@ HTML_PAGE = """<!doctype html>
       <span class="pill"><span class="dot"></span> Đang hoạt động</span>
       <span class="pill">Máy đang bật: <b id="statOnline">0</b></span>
       <span class="pill">Tài khoản chờ: <b id="statCreds">0</b></span>
+      <button class="sm ghost" onclick="createDesktopShortcut()" title="Tạo nút bấm mở nhanh ngoài màn hình Desktop">📌 Ghim nút ra Desktop</button>
     </div>
   </header>
 
@@ -1900,6 +1975,15 @@ async function stopAutoFlow() {
   showToast('Đã dừng toàn bộ quy trình đang chạy.');
 }
 
+async function createDesktopShortcut() {
+  const d = await api('/api/create_shortcut', {});
+  if (d && d.ok) {
+    showToast('Đã tạo nút "Google AI Pro Manager" ngoài màn hình Desktop!');
+  } else {
+    showToast((d && d.error) || 'Không tạo được shortcut');
+  }
+}
+
 async function clearLogs() {
   await api('/api/clear_logs', {});
   rawLogs = [];
@@ -1982,6 +2066,35 @@ setInterval(refreshDevices, 6000);
 </body>
 </html>
 """
+
+
+def create_desktop_shortcut():
+    """Tạo nút mở nhanh ngoài màn hình chính (Desktop) trỏ về file launcher của repo hiện tại."""
+    root_bat = os.path.abspath(os.path.join(HERE, "..", "Chay_Giao_Dien_Web.bat"))
+    local_bat = os.path.join(HERE, "Mo_Web_UI.bat")
+    target_bat = root_bat if os.path.exists(root_bat) else local_bat
+    work_dir = os.path.dirname(target_bat)
+    icon_src = MUMU_MGR if os.path.exists(MUMU_MGR) else r"C:\Windows\System32\shell32.dll,13"
+    ps_script = (
+        "$desk = [Environment]::GetFolderPath('Desktop'); "
+        "$lnkPath = Join-Path $desk 'Google AI Pro Manager.lnk'; "
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$s = $ws.CreateShortcut($lnkPath); "
+        f"$s.TargetPath = '{target_bat.replace(chr(39), chr(39)*2)}'; "
+        f"$s.WorkingDirectory = '{work_dir.replace(chr(39), chr(39)*2)}'; "
+        f"$s.IconLocation = '{icon_src.replace(chr(39), chr(39)*2)}'; "
+        "$s.Description = 'Mở giao diện quản lý Google AI Pro Trial'; "
+        "$s.Save(); Write-Output $lnkPath"
+    )
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15
+    )
+    if r.returncode == 0:
+        path_out = r.stdout.strip()
+        add_log(f"[OK] Đã ghim nút mở nhanh ra Desktop: {path_out}")
+        return True, path_out
+    return False, (r.stderr.strip() or r.stdout.strip() or "Lỗi tạo shortcut")
 
 
 def parse_cred_lines(raw: str):
@@ -2211,11 +2324,34 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=run_pro_trials_parallel, args=(serials, bool(body.get("scan"))), daemon=True).start()
         elif p == "/api/fix_and_retry":
             threading.Thread(target=fix_and_retry_parallel, args=(serials,), daemon=True).start()
+        elif p == "/api/create_shortcut":
+            ok, info = create_desktop_shortcut()
+            self._send_json({"ok": ok, "path": info if ok else "", "error": "" if ok else info})
+            return
 
         self._send_json({"ok": True})
 
 
+def _is_port_open(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.8)
+        return s.connect_ex((host, port)) == 0
+
+
 if __name__ == "__main__":
-    add_log(f"[OK] Web UI sẵn sàng tại http://127.0.0.1:{PORT}")
+    url = f"http://127.0.0.1:{PORT}"
+    open_browser = "--open-browser" in sys.argv
+    if _is_port_open("127.0.0.1", PORT):
+        print(f"[OK] Web UI đang chạy sẵn tại {url} — đang mở trình duyệt...")
+        webbrowser.open(url)
+        sys.exit(0)
+
+    add_log(f"[OK] Web UI sẵn sàng tại {url} (MuMu: {os.path.dirname(MUMU_MGR)})")
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    print(f"============================================================")
+    print(f"  Google AI Pro Trial Manager đang chạy tại: {url}")
+    print(f"  Giữ cửa sổ này (hoặc thu nhỏ) trong lúc sử dụng công cụ.")
+    print(f"============================================================")
     srv.serve_forever()
