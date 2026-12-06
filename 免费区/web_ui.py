@@ -110,6 +110,7 @@ COMMON_PORTS = (
     "7555", "62001", "21503",
 )
 PORT = 8765
+MAX_MUMU_TABS = 2
 
 LOGS = []
 LOGS_LOCK = threading.Lock()
@@ -121,6 +122,7 @@ DEVICE_BUSY_ACTION = {}    # serial -> tên tác vụ đang chạy (chống bấ
 MANUAL_HOLD_SERIALS = {}   # serial -> email đang dừng ở màn lỗi/xác minh (tuyệt đối không đẩy làm lại từ đầu)
 PENDING_SERIAL_EMAIL = {}  # serial -> normalized email (giữ máy riêng cho đúng Gmail)
 ACTIVE_EMAILS = set()      # các email đang chạy trong hàng đợi
+UPDATE_BLOCKED_SERIALS = set()  # các serial đã khóa tự động update CH Play / GMS
 LAST_API_CALL = {}         # key -> timestamp (debounce chống nháy đúp chuột)
 AUTO_FLOW_STOP = threading.Event()
 RUNNING_PROCS = set()
@@ -409,6 +411,31 @@ def list_devices_and_accounts():
     return items
 
 
+def block_google_auto_updates(serial: str, force: bool = False):
+    """Khóa tự động cập nhật ngầm của CH Play, Play Services & WebView (tránh văng màn hình xác minh mail & giữ nguyên bản Play Store)."""
+    if not serial:
+        return
+    if not force and serial in UPDATE_BLOCKED_SERIALS:
+        return
+    if not ensure_adb_root(serial):
+        return
+    script = "; ".join([
+        "settings put global verifier_verify_adb_installs 0",
+        "cmd appops set com.android.vending REQUEST_INSTALL_PACKAGES ignore",
+        "pm disable-user --user 0 com.android.providers.downloads",
+        "pm disable com.android.vending/com.google.android.finsky.emergencyselfupdate.EmergencySelfUpdateService",
+        "pm disable com.android.vending/com.google.android.finsky.recoverymode.safeselfupdate.SafeSelfUpdateService",
+        "pm disable com.android.vending/com.google.android.finsky.services.PackageUpdateService",
+        "pm disable com.android.vending/com.google.android.finsky.installservice.InstallService",
+        "pm disable com.android.vending/com.google.android.finsky.installservice.AppRecoveryUpdateService",
+        "pm disable com.android.vending/com.google.android.finsky.installservice.DevTriggeredUpdateService",
+        "pm disable com.android.vending/com.google.android.finsky.scheduler.process.backgroundimpl.PhoneskyJobServiceBackground",
+    ])
+    run_adb("shell", f"{script} >/dev/null 2>&1", serial=serial, timeout=20)
+    UPDATE_BLOCKED_SERIALS.add(serial)
+    add_log("[OK] Đã chặn tự động update CH Play / Play Services (chống văng màn xác minh).", serial)
+
+
 def install_google_one(serial: str):
     g1_dir = os.path.join(HERE, "backup_apk", "google_one")
     g1 = [
@@ -424,12 +451,89 @@ def install_google_one(serial: str):
     add_log(r.stdout.strip() or r.stderr.strip(), serial)
 
 
+def _shutdown_and_delete_tab(idx: str, serial: str = "", reason: str = ""):
+    tag = f"Tab {idx}"
+    if reason:
+        add_log(reason, tag)
+    else:
+        add_log(f"Đang tắt và xóa Tab {idx}...", tag)
+    run_mumu("control", "-v", str(idx), "shutdown", timeout=20)
+    for _ in range(15):
+        time.sleep(1.5)
+        chk = run_mumu("info", "-v", str(idx), timeout=10)
+        try:
+            if chk and not json.loads(chk.stdout).get("is_process_started"):
+                break
+        except Exception:
+            break
+    r = run_mumu("delete", "-v", str(idx), timeout=30)
+    if serial:
+        run_adb("disconnect", serial, timeout=5)
+        UPDATE_BLOCKED_SERIALS.discard(serial)
+        with BUSY_LOCK:
+            PENDING_SERIAL_EMAIL.pop(serial, None)
+            MANUAL_HOLD_SERIALS.pop(serial, None)
+    add_log(f"[OK] Đã xóa xong Tab {idx}.", tag)
+    return r
+
+
+def prune_surplus_mumu_tabs(max_tabs: int = MAX_MUMU_TABS):
+    """Nếu đang có nhiều hơn max_tabs máy MuMu, tự động xóa bớt các máy cũ đang rảnh."""
+    with MUMU_CREATE_LOCK:
+        tabs = get_mumu_all_tabs()
+        if len(tabs) <= max_tabs:
+            return
+        need_del = len(tabs) - max_tabs
+        with BUSY_LOCK:
+            busy_snap = set(BUSY_SERIALS) | set(DEVICE_BUSY_ACTION.keys())
+        candidates = [t for t in tabs if t.get("serial") not in busy_snap]
+        candidates.sort(
+            key=lambda t: (
+                1 if t.get("started") else 0,
+                int(t["index"]) if str(t.get("index", "")).isdigit() else 9999,
+            )
+        )
+        for old_t in candidates[:need_del]:
+            _shutdown_and_delete_tab(
+                old_t["index"],
+                old_t.get("serial", ""),
+                reason=f"[*] Dư quá {max_tabs} MuMu — tự động xóa máy cũ Tab {old_t['index']} ({old_t.get('serial', '')})...",
+            )
+
+
 def create_android12_env(reserve_email: str = ""):
     if not os.path.exists(MUMU_MGR):
         add_log("[X] Không tìm thấy MuMuManager.exe")
         return None
     expected_serial = None
+    temp_boot_lock = not bool(reserve_email)
     with MUMU_CREATE_LOCK:
+        tabs = get_mumu_all_tabs()
+        if len(tabs) >= MAX_MUMU_TABS:
+            need_del = len(tabs) - (MAX_MUMU_TABS - 1)
+            with BUSY_LOCK:
+                busy_snap = set(BUSY_SERIALS) | set(DEVICE_BUSY_ACTION.keys())
+            candidates = [t for t in tabs if t.get("serial") not in busy_snap]
+            candidates.sort(
+                key=lambda t: (
+                    1 if t.get("started") else 0,
+                    int(t["index"]) if str(t.get("index", "")).isdigit() else 9999,
+                )
+            )
+            if len(candidates) < need_del:
+                add_log(
+                    f"[!] Đã đủ cố định {MAX_MUMU_TABS} giả lập MuMu đang bận — không tạo thêm máy thứ {MAX_MUMU_TABS + 1}.",
+                    "Queue",
+                )
+                return None
+            for old_t in candidates[:need_del]:
+                _shutdown_and_delete_tab(
+                    old_t["index"],
+                    old_t.get("serial", ""),
+                    reason=f"[*] Giữ cố định tối đa {MAX_MUMU_TABS} MuMu — xóa máy cũ Tab {old_t['index']} ({old_t.get('serial', '')}) để tạo máy mới...",
+                )
+            time.sleep(1.0)
+
         add_log("[*] Đang tạo tab giả lập Android 12 mới...")
         res = run_mumu("create", "-n", "1", "--version", "12", timeout=60)
         if not res or res.returncode != 0:
@@ -442,14 +546,14 @@ def create_android12_env(reserve_email: str = ""):
             add_log(f"[!] Không đọc được index máy mới: {res.stdout}")
             return None
 
-        if reserve_email:
-            try:
-                expected_serial = f"127.0.0.1:{16384 + int(new_idx) * 32}"
-                with BUSY_LOCK:
-                    BUSY_SERIALS.add(expected_serial)
+        try:
+            expected_serial = f"127.0.0.1:{16384 + int(new_idx) * 32}"
+            with BUSY_LOCK:
+                BUSY_SERIALS.add(expected_serial)
+                if reserve_email:
                     PENDING_SERIAL_EMAIL[expected_serial] = reserve_email
-            except Exception:
-                expected_serial = None
+        except Exception:
+            expected_serial = None
 
         add_log(f"[*] Đã tạo Tab {new_idx} (Android 12). Đang bật ROOT & cấu hình...")
         run_mumu(
@@ -492,11 +596,11 @@ def create_android12_env(reserve_email: str = ""):
         add_log(f"[!] Tab {new_idx} khởi động quá lâu, hãy kiểm tra thủ công.")
         return None
 
-    if reserve_email:
-        with BUSY_LOCK:
-            if expected_serial and expected_serial != serial:
-                BUSY_SERIALS.discard(expected_serial)
-                PENDING_SERIAL_EMAIL.pop(expected_serial, None)
+    with BUSY_LOCK:
+        if expected_serial and expected_serial != serial:
+            BUSY_SERIALS.discard(expected_serial)
+            PENDING_SERIAL_EMAIL.pop(expected_serial, None)
+        if reserve_email:
             BUSY_SERIALS.add(serial)
             PENDING_SERIAL_EMAIL[serial] = reserve_email
 
@@ -508,6 +612,12 @@ def create_android12_env(reserve_email: str = ""):
             break
         time.sleep(2)
     install_google_one(serial)
+    block_google_auto_updates(serial, force=True)
+    if temp_boot_lock:
+        with BUSY_LOCK:
+            if expected_serial:
+                BUSY_SERIALS.discard(expected_serial)
+            BUSY_SERIALS.discard(serial)
     add_log("[OK] Môi trường Android 12 mới đã sẵn sàng!", serial)
     return serial
 
@@ -564,20 +674,10 @@ def shutdown_mumu_tabs(serials=None, indices=None):
 
 
 def delete_mumu_instances(serials=None, indices=None):
+    tabs_by_idx = {t["index"]: t.get("serial", "") for t in get_mumu_all_tabs()}
     idxs = _resolve_mumu_indices(serials, indices)
     for idx in idxs:
-        add_log(f"Đang tắt và xóa Tab {idx}...", f"Tab {idx}")
-        run_mumu("control", "-v", idx, "shutdown", timeout=20)
-        for _ in range(15):
-            time.sleep(2)
-            chk = run_mumu("info", "-v", idx, timeout=10)
-            try:
-                if chk and not json.loads(chk.stdout).get("is_process_started"):
-                    break
-            except Exception:
-                break
-        r = run_mumu("delete", "-v", idx, timeout=30)
-        add_log(r.stdout.strip() if r else "Done", f"Tab {idx}")
+        _shutdown_and_delete_tab(idx, tabs_by_idx.get(str(idx), ""))
 
 
 def rotate_android12_env(serials):
@@ -893,14 +993,26 @@ def do_login(serial: str, email: str, password: str, secret: str):
             add_log("[X] Sai mật khẩu — dừng tài khoản này (giữ nguyên màn hình để bạn sửa nếu cần).", serial)
             return False
 
-        # Vướng xác minh / captcha / prompt => chờ ngay trong vòng lặp để khi bạn xử lý xong thì TỰ CHẠY TIẾP bước kế tiếp!
+        # Vướng xác minh / captcha / prompt => hạn chế tối đa uiautomator dump để KHÔNG làm văng/đơ WebView xác minh mail!
         if screen in ("MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT"):
             if wait_msg_screen != screen:
-                add_log(f"[!] Đang ở bước {screen_vi} — chờ bạn xác nhận trên giả lập (xong sẽ tự chạy tiếp)...", serial)
+                add_log(f"[!] Đang ở bước {screen_vi} — giữ yên màn hình chờ bạn xác nhận (không quét dồn dập tránh văng)...", serial)
                 wait_msg_screen = screen
-            time.sleep(2.5)
+            for _ in range(4):
+                if AUTO_FLOW_STOP.is_set():
+                    break
+                time.sleep(2.5)
+                if has_google_account(serial, email):
+                    time.sleep(1.2)
+                    for btn in ("I agree", "Tôi đồng ý", "MORE", "ACCEPT"):
+                        tap_text(serial, btn, exact=True)
+                    with BUSY_LOCK:
+                        MANUAL_HOLD_SERIALS.pop(serial, None)
+                    add_log(f"[OK] Đăng nhập thành công: {email}", serial)
+                    return True
             continue
-        wait_msg_screen = ""
+        if screen not in ("MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT", "TOTP_CHOOSE", "TOTP_INPUT"):
+            wait_msg_screen = ""
 
         if screen == "CHECKING_INFO":
             time.sleep(2.0)
@@ -985,9 +1097,9 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 time.sleep(2.5)
             else:
                 if wait_msg_screen != "TOTP_CHOOSE":
-                    add_log("[!] Cần chọn phương thức 2FA thủ công — chờ bạn chọn trên giả lập...", serial)
+                    add_log("[!] Cần chọn phương thức 2FA thủ công — giữ yên chờ bạn chọn trên giả lập...", serial)
                     wait_msg_screen = "TOTP_CHOOSE"
-                time.sleep(2.5)
+                time.sleep(6.0)
             continue
 
         if screen == "TOTP_INPUT":
@@ -1000,7 +1112,7 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 if wait_msg_screen != "TOTP_INPUT":
                     add_log("[!] Đang chờ nhập/xác nhận mã 2FA trên giả lập...", serial)
                     wait_msg_screen = "TOTP_INPUT"
-                time.sleep(2.5)
+                time.sleep(6.0)
             continue
 
         if screen == "CONSENT":
@@ -1151,6 +1263,7 @@ def run_emulator_auto_flow(serial: str, email: str, password: str, secret: str, 
 
         add_log(f"[*] Bắt đầu xử lý {clean}...", serial)
         ensure_connected(serial)
+        block_google_auto_updates(serial)
         g1_check = run_adb("shell", "pm", "path", "com.google.android.apps.subscriptions.red", serial=serial, timeout=8).stdout
         if "package:" not in g1_check and not AUTO_FLOW_STOP.is_set():
             add_log("[*] Máy chưa có Google One — đang cài đặt...", serial)
@@ -1198,24 +1311,39 @@ def run_emulator_auto_flow(serial: str, email: str, password: str, secret: str, 
 
 def run_emulator_auto_queue(target_creds, target_serials=None, workers: int = 2, run_trials: bool = False):
     AUTO_FLOW_STOP.clear()
+    prune_surplus_mumu_tabs(MAX_MUMU_TABS)
     deduped = []
     seen = set()
+    skipped_overflow = 0
     with BUSY_LOCK:
+        avail_slots = max(0, MAX_MUMU_TABS - len(BUSY_SERIALS))
         for email, pw, secret in target_creds:
             clean = _norm_email(email)
             if not clean or clean in seen or clean in ACTIVE_EMAILS:
                 continue
             seen.add(clean)
+            if len(deduped) >= avail_slots:
+                skipped_overflow += 1
+                continue
             ACTIVE_EMAILS.add(clean)
             deduped.append((email, pw, secret))
 
     if not deduped:
-        add_log("[!] Các tài khoản này đang được xử lý rồi — bỏ qua thao tác bấm trùng.", "Queue")
+        if skipped_overflow > 0:
+            add_log(f"[!] Đang có đủ {MAX_MUMU_TABS} máy MuMu đang chạy — đợi máy hiện tại xong rồi bấm Chạy tiếp.", "Queue")
+        else:
+            add_log("[!] Các tài khoản này đang được xử lý rồi — bỏ qua thao tác bấm trùng.", "Queue")
         return
 
+    if skipped_overflow > 0:
+        add_log(
+            f"[*] Cố định tối đa {MAX_MUMU_TABS} MuMu: chạy {len(deduped)} Gmail trước (còn {skipped_overflow} dòng giữ trong ô nhập để bấm Chạy tiếp sau khi thanh toán xong).",
+            "Queue",
+        )
+
     total = len(deduped)
-    workers = max(1, min(int(workers or total), 5, total))
-    add_log(f"[*] Chạy {workers} luồng cho {total} tài khoản (1 máy = 1 Gmail)...", "Queue")
+    workers = max(1, min(int(workers or total), MAX_MUMU_TABS, total))
+    add_log(f"[*] Chạy {workers} luồng cho {total} tài khoản (cố định tối đa {MAX_MUMU_TABS} MuMu, thừa/cũ tự xóa tạo mới)...", "Queue")
 
     q = queue.Queue()
     for idx, cred in enumerate(deduped):
@@ -1607,10 +1735,10 @@ HTML_PAGE = """<!doctype html>
         <div class="row">
           <button class="green hero" style="flex:1.6;" onclick="runEmulatorAutoFlow(false, true)">🚀 Chạy Tự Động (Đăng nhập → Mở Pop)</button>
           <button class="purple hero" style="flex:1;" onclick="runEmulatorAutoFlow(false, false)">🔑 Chỉ Đăng nhập</button>
-          <div class="worker-box" title="Số luồng chạy cùng lúc (tự khớp theo số dòng)">
+          <div class="worker-box" title="Số luồng chạy cùng lúc (cố định tối đa 2 MuMu)">
             <span>Luồng</span>
             <button class="ghost" type="button" onclick="stepWorkers(-1)">−</button>
-            <input type="number" id="autoWorkers" value="1" min="1" max="5">
+            <input type="number" id="autoWorkers" value="2" min="1" max="2">
             <button class="ghost" type="button" onclick="stepWorkers(1)">＋</button>
           </div>
           <button class="red hero" onclick="stopAutoFlow()">⏹ Dừng</button>
@@ -1668,6 +1796,7 @@ HTML_PAGE = """<!doctype html>
             <button class="ghost" onclick="doAction('/api/clear_one', null, 'Đang xóa DL Google One...')">Xóa cache Google One</button>
             <button class="ghost" onclick="doAction('/api/open_payments', null, 'Đang mở Hồ sơ thanh toán...')">💳 Mở trang Thanh toán</button>
             <button class="ghost" onclick="doAction('/api/open_accounts', null, 'Đang mở Settings → TK...')">⚙ Mở Cài đặt tài khoản</button>
+            <button class="ghost" onclick="doAction('/api/block_play_update', null, 'Đang chặn tự động update CH Play...')">🛡 Chặn Update CH Play</button>
             <button class="ghost" onclick="doAction('/api/install_backup', null, 'Đang cài APK Backup...')">📦 Cài lại Google One/Play</button>
           </div>
         </div>
@@ -1745,7 +1874,7 @@ function getSelectedSerials() {
 function stepWorkers(delta) {
   const wEl = document.getElementById('autoWorkers');
   const cur = parseInt(wEl.value, 10) || 1;
-  wEl.value = Math.min(5, Math.max(1, cur + delta));
+  wEl.value = Math.min(2, Math.max(1, cur + delta));
 }
 
 function clearCredsBox() {
@@ -1772,9 +1901,9 @@ function updateCredCount() {
   const hint = document.getElementById('credHint');
   const wEl = document.getElementById('autoWorkers');
   if (cnt > 0) {
-    const w = Math.min(5, cnt);
+    const w = Math.min(2, cnt);
     if (wEl) wEl.value = w;
-    if (hint) hint.textContent = `Đã nhập ${cnt} tài khoản → chạy ${w} luồng`;
+    if (hint) hint.textContent = cnt > 2 ? `Đã nhập ${cnt} nick → chạy 2 máy/lượt (tối đa 2 MuMu)` : `Đã nhập ${cnt} tài khoản → chạy ${w} luồng`;
   } else {
     if (hint) hint.textContent = 'Chưa dán tài khoản';
   }
@@ -2323,6 +2452,8 @@ class Handler(BaseHTTPRequestHandler):
             run_parallel(lambda pair: (ensure_connected(pair[1]), run_adb("shell", "am", "start", "-a", "android.settings.SYNC_SETTINGS", "--activity-clear-top", serial=pair[1]), add_log("Đã mở Settings → Tài khoản.", pair[1])))
         elif p == "/api/open_payments":
             run_parallel(lambda pair: (ensure_connected(pair[1]), run_adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "https://payments.google.com/payments/home#settings", serial=pair[1]), add_log("Đã mở Hồ sơ thanh toán.", pair[1])))
+        elif p == "/api/block_play_update":
+            run_parallel(lambda pair: block_google_auto_updates(pair[1], force=True))
         elif p == "/api/install_backup":
             def _inst_i(pair):
                 _, s = pair
@@ -2334,6 +2465,7 @@ class Handler(BaseHTTPRequestHandler):
                     add_log("Cài Play Store...", s)
                     r = run_adb("install-multiple", "-r", "-d", *ps, serial=s, timeout=120)
                     add_log(r.stdout.strip() or r.stderr.strip(), s)
+                block_google_auto_updates(s, force=True)
             run_parallel(_inst_i)
         elif p == "/api/run_trials":
             threading.Thread(target=run_pro_trials_parallel, args=(serials, bool(body.get("scan"))), daemon=True).start()
