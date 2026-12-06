@@ -37,6 +37,10 @@ LOGS = []
 LOGS_LOCK = threading.Lock()
 PRO_TRIAL_LOCK = threading.Lock()
 MUMU_CREATE_LOCK = threading.Lock()
+BUSY_LOCK = threading.Lock()
+BUSY_SERIALS = set()
+PENDING_SERIAL_EMAIL = {}  # serial -> normalized email (giữ máy khi chờ xác nhận thủ công)
+ACTIVE_EMAILS = set()      # các email đang chạy trong hàng đợi
 AUTO_FLOW_STOP = threading.Event()
 FINISHED_BROWSER_EVENTS = []
 FINISHED_BROWSER_SEQ = 0
@@ -513,6 +517,68 @@ def has_google_account(serial: str, email: str = "") -> bool:
     return bool(re.search(r"Account \{name=([^,]+),\s*type=com\.google\}", out))
 
 
+def _find_next_button(nodes):
+    for n in nodes:
+        txt = (n.attrib.get("text") or "").strip().lower()
+        rid = (n.attrib.get("resource-id") or "").lower()
+        if txt in ("next", "tiếp theo") or rid.endswith("next"):
+            pt = center_of(n.attrib.get("bounds", ""))
+            if pt:
+                return pt
+    return None
+
+
+def _detect_login_screen(nodes, email: str):
+    """Nhận diện màn hình đăng nhập hiện tại trên giả lập."""
+    texts = [n.attrib.get("text", "").strip() for n in nodes if (n.attrib.get("text") or "").strip()]
+    joined = " | ".join(texts)
+    low = joined.lower()
+
+    if "wrong password" in low or "sai mật khẩu" in low:
+        return "WRONG_PASSWORD", joined, None, None
+    if "recaptcha" in low or "not a robot" in low or "không phải người máy" in low:
+        return "RECAPTCHA", joined, None, None
+    if "checking info" in low or "đang kiểm tra thông tin" in low:
+        return "CHECKING_INFO", joined, None, None
+    if "google authenticator" in low:
+        return "TOTP_CHOOSE", joined, None, None
+    if "check your" in low or "tap yes" in low or "kiểm tra điện thoại" in low:
+        return "PROMPT_WAIT", joined, None, None
+
+    edit_pt = None
+    is_id_field = False
+    for n in nodes:
+        cls = n.attrib.get("class", "")
+        rid = (n.attrib.get("resource-id") or "").lower()
+        if rid == "identifierid":
+            edit_pt = center_of(n.attrib.get("bounds", ""))
+            is_id_field = True
+            break
+        if "EditText" in cls and not edit_pt:
+            edit_pt = center_of(n.attrib.get("bounds", ""))
+
+    next_pt = _find_next_button(nodes)
+
+    if any(k in low for k in ("show password", "hiện mật khẩu", "enter your password", "nhập mật khẩu")) and edit_pt:
+        return "PASSWORD_INPUT", joined, edit_pt, next_pt
+
+    if is_id_field or (
+        edit_pt and any(k in low for k in ("sign in", "đăng nhập", "email or phone", "email hoặc số điện thoại", "forgot email", "bạn quên địa chỉ email"))
+    ):
+        return "EMAIL_INPUT", joined, edit_pt, next_pt
+
+    if edit_pt and any(k in low for k in ("2-step", "xác minh 2 bước", "authenticator", "enter code", "nhập mã", "verification code", "mã xác minh")):
+        return "TOTP_INPUT", joined, edit_pt, next_pt
+
+    if any(k in texts for k in ("I agree", "Tôi đồng ý", "Don't turn on", "MORE", "ACCEPT")):
+        return "CONSENT", joined, None, None
+
+    if not edit_pt and ("sign in to find the latest" in low or any(t.lower() in ("sign in", "đăng nhập") for t in texts)):
+        return "SIGN_IN_BTN", joined, None, None
+
+    return "UNKNOWN", joined, edit_pt, next_pt
+
+
 def do_login(serial: str, email: str, password: str, secret: str):
     ensure_connected(serial)
     if "@" not in email:
@@ -520,142 +586,131 @@ def do_login(serial: str, email: str, password: str, secret: str):
     if has_google_account(serial, email):
         add_log(f"[OK] Tài khoản {email} đã có sẵn trên máy — chạy quy trình luôn!", serial)
         return True
-    add_log(f"Mở màn hình đăng nhập Google cho {email}...", serial)
-    run_adb(
-        "shell",
-        "am",
-        "start",
-        "-a",
-        "android.settings.ADD_ACCOUNT_SETTINGS",
-        "--esa",
-        "account_types",
-        "com.google",
-        "--activity-clear-top",
-        serial=serial,
-    )
-    edit_pt = next_pt = None
-    for _ in range(12):
-        time.sleep(1.5)
-        for n in dump_ui_nodes(serial):
-            if n.attrib.get("resource-id") == "identifierId" or "EditText" in n.attrib.get("class", ""):
-                edit_pt = center_of(n.attrib.get("bounds", ""))
-            if "Button" in n.attrib.get("class", "") and n.attrib.get("text", "").strip().lower() == "next":
-                next_pt = center_of(n.attrib.get("bounds", ""))
-        if edit_pt and next_pt:
-            break
-    if not edit_pt:
-        add_log("[!] Không tìm thấy ô nhập email.", serial)
-        return False
 
-    run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
-    time.sleep(0.4)
-    run_adb("shell", "input", "text", email, serial=serial)
-    time.sleep(0.4)
-    run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
-    add_log("Đã nhập email, chờ trang mật khẩu...", serial)
-
-    pw_pt = pw_next_pt = None
-    for attempt in range(110):
-        if attempt == 10 and not pw_pt:
-            add_log("[!] Chưa thấy ô mật khẩu (có thể dính reCAPTCHA) — đang chờ bạn xử lý trên giả lập...", serial)
-        if AUTO_FLOW_STOP.is_set():
-            add_log("[!] Đã dừng chờ do có lệnh dừng hàng đợi.", serial)
-            return False
-        time.sleep(1.5 if attempt < 10 else 3.0)
-        nodes = dump_ui_nodes(serial)
-        if not any("Show password" in n.attrib.get("text", "") or email.lower() in n.attrib.get("text", "").lower() for n in nodes):
-            continue
-        for n in nodes:
-            if "EditText" in n.attrib.get("class", ""):
-                pw_pt = center_of(n.attrib.get("bounds", ""))
-            if "Button" in n.attrib.get("class", "") and n.attrib.get("text", "").strip().lower() == "next":
-                pw_next_pt = center_of(n.attrib.get("bounds", ""))
-        if pw_pt and pw_next_pt:
-            break
-    if not pw_pt:
-        add_log("[X] Hết thời gian chờ ô nhập mật khẩu.", serial)
-        return False
-
-    run_adb("shell", "input", "tap", str(pw_pt[0]), str(pw_pt[1]), serial=serial)
-    time.sleep(0.4)
-    safe_pw = password.replace("'", "'\\''")
-    run_adb("shell", f"input text '{safe_pw}'", serial=serial)
-    time.sleep(0.4)
-    run_adb("shell", "input", "tap", str(pw_next_pt[0]), str(pw_next_pt[1]), serial=serial)
-    add_log("Đã nhập mật khẩu...", serial)
-
-    time.sleep(3.5)
-    texts = [n.attrib.get("text", "") for n in dump_ui_nodes(serial) if n.attrib.get("text")]
-    joined = " | ".join(texts)
-
-    if "Wrong password" in joined:
-        add_log("[X] Sai mật khẩu!", serial)
-        return False
-
-    if "reCAPTCHA" in joined or "not a robot" in joined or "Check your" in joined:
-        add_log("[!] Dính reCAPTCHA / xác minh Prompt — đang chờ bạn check trên giả lập...", serial)
-        resolved = False
-        for _ in range(100):
-            if AUTO_FLOW_STOP.is_set():
-                add_log("[!] Đã dừng chờ check.", serial)
-                return False
-            time.sleep(3.0)
-            acc_out = run_adb("shell", "dumpsys", "account", serial=serial, timeout=8).stdout.lower()
-            if email.lower() in acc_out:
-                add_log("[OK] Phát hiện tài khoản đã đăng nhập xong!", serial)
-                return True
-            texts = [n.attrib.get("text", "") for n in dump_ui_nodes(serial) if n.attrib.get("text")]
-            joined = " | ".join(texts)
-            if "Wrong password" in joined:
-                add_log("[X] Sai mật khẩu!", serial)
-                return False
-            if ("Google Authenticator" in joined and secret) or any(
-                k in joined for k in ("I agree", "Don't turn on", "MORE")
-            ):
-                resolved = True
-                break
-        if not resolved:
-            add_log("[X] Hết thời gian chờ xử lý reCAPTCHA / xác minh.", serial)
-            return False
-
-    if "Google Authenticator" in joined and secret:
-        add_log("Chọn Google Authenticator...", serial)
-        tap_text(serial, "Google Authenticator")
+    # Chỉ bỏ qua ADD_ACCOUNT_SETTINGS nếu đang ở sẵn màn nhập email/pass/2FA/consent
+    cur_nodes = dump_ui_nodes(serial)
+    cur_screen, _, _, _ = _detect_login_screen(cur_nodes, email)
+    if cur_screen not in ("EMAIL_INPUT", "PASSWORD_INPUT", "TOTP_CHOOSE", "TOTP_INPUT", "CONSENT"):
+        add_log(f"Mở màn hình đăng nhập Google cho {email}...", serial)
+        run_adb(
+            "shell",
+            "am",
+            "start",
+            "-a",
+            "android.settings.ADD_ACCOUNT_SETTINGS",
+            "--esa",
+            "account_types",
+            "com.google",
+            "--activity-clear-top",
+            serial=serial,
+        )
         time.sleep(2.5)
-        fill_totp(serial, secret)
-        time.sleep(3.5)
 
-    for _ in range(5):
-        if has_google_account(serial, email):
-            add_log(f"[OK] Đã xác nhận tài khoản {email} trên máy — chạy quy trình!", serial)
-            return True
-        if tap_text(serial, "I agree", exact=True):
-            add_log("Đã bấm I agree", serial)
-            time.sleep(3.5)
-            continue
-        if tap_text(serial, "Don't turn on", exact=True):
-            add_log("Đã bấm Don't turn on", serial)
-            time.sleep(3)
-            continue
-        if tap_text(serial, "MORE", exact=True):
-            time.sleep(1)
-            tap_text(serial, "ACCEPT", exact=True)
-            add_log("Đã bấm MORE → ACCEPT", serial)
-            time.sleep(3)
-            continue
-        break
+    last_screen = ""
+    email_done = False
+    pw_done = False
+    totp_done = False
 
-    for wait_i in range(100):
-        if has_google_account(serial, email):
-            add_log(f"[OK] Hoàn tất đăng nhập & đã có tài khoản {email} trên máy!", serial)
-            return True
-        if wait_i == 3:
-            add_log(f"[!] Chưa thấy tài khoản {email} trên máy — đang chờ bạn hoàn tất xác minh trên giả lập...", serial)
+    for step in range(120):
         if AUTO_FLOW_STOP.is_set():
-            add_log("[!] Đã dừng chờ tài khoản.", serial)
+            add_log("[!] Đã dừng theo lệnh dừng hàng đợi.", serial)
             return False
-        time.sleep(3.0)
-    add_log(f"[X] Hết thời gian chờ tài khoản {email}.", serial)
+
+        if has_google_account(serial, email):
+            add_log(f"[OK] Tài khoản {email} đã đăng nhập xong trên máy!", serial)
+            return True
+
+        nodes = dump_ui_nodes(serial)
+        screen, joined, edit_pt, next_pt = _detect_login_screen(nodes, email)
+        if screen != last_screen:
+            add_log(f"[Màn hình: {screen}]" + (f" ({joined[:90]})" if screen == "UNKNOWN" and joined else ""), serial)
+            last_screen = screen
+
+        if screen == "WRONG_PASSWORD":
+            add_log("[X] Sai mật khẩu!", serial)
+            return False
+
+        if screen == "SIGN_IN_BTN":
+            if tap_text(serial, "Sign in", exact=True) or tap_text(serial, "Đăng nhập", exact=True):
+                add_log("Đã bấm Sign in → chờ mở màn hình nhập email...", serial)
+            time.sleep(2.5)
+            continue
+
+        if screen in ("CHECKING_INFO", "RECAPTCHA", "PROMPT_WAIT", "UNKNOWN"):
+            time.sleep(2.5)
+            continue
+
+        if screen == "EMAIL_INPUT" and edit_pt:
+            if not email_done:
+                run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
+                time.sleep(0.7)
+                # Xóa nhanh nếu ô đang có chữ cũ
+                run_adb("shell", "input", "keyevent", "123", serial=serial)
+                run_adb("shell", "input", "text", email, serial=serial)
+                time.sleep(0.5)
+                if next_pt:
+                    run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
+                else:
+                    run_adb("shell", "input", "keyevent", "66", serial=serial)
+                email_done = True
+                add_log(f"Đã điền email ({email}) → chờ chuyển màn...", serial)
+                time.sleep(2.5)
+            else:
+                # Nếu vẫn kẹt ở EMAIL_INPUT sau khi bấm Next, thử bấm Next lại
+                if next_pt:
+                    run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
+                email_done = False
+                time.sleep(2.0)
+            continue
+
+        if screen == "PASSWORD_INPUT" and edit_pt:
+            if not pw_done:
+                run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
+                time.sleep(0.7)
+                safe_pw = password.replace("'", "'\\''")
+                run_adb("shell", f"input text '{safe_pw}'", serial=serial)
+                time.sleep(0.5)
+                if next_pt:
+                    run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
+                else:
+                    run_adb("shell", "input", "keyevent", "66", serial=serial)
+                pw_done = True
+                add_log("Đã điền mật khẩu → chờ chuyển màn...", serial)
+                time.sleep(3.0)
+            else:
+                time.sleep(2.5)
+            continue
+
+        if screen == "TOTP_CHOOSE":
+            if secret:
+                add_log("Chọn phương thức Google Authenticator...", serial)
+                tap_text(serial, "Google Authenticator")
+                time.sleep(2.5)
+            else:
+                add_log("[!] Cần chọn/nhập 2FA thủ công (chưa có secret).", serial)
+                time.sleep(3.0)
+            continue
+
+        if screen == "TOTP_INPUT":
+            if secret and not totp_done:
+                fill_totp(serial, secret)
+                totp_done = True
+                time.sleep(3.0)
+            else:
+                time.sleep(3.0)
+            continue
+
+        if screen == "CONSENT":
+            for btn in ("I agree", "Tôi đồng ý", "Don't turn on", "MORE", "ACCEPT"):
+                if tap_text(serial, btn, exact=True):
+                    add_log(f"Đã bấm {btn}", serial)
+                    time.sleep(2.5)
+                    break
+            continue
+
+        time.sleep(2.0)
+
+    add_log(f"[X] Hết thời gian chờ đăng nhập {email}.", serial)
     return False
 
 
@@ -673,59 +728,127 @@ def mark_email_finished(email: str):
             del FINISHED_BROWSER_EVENTS[:-100]
 
 
+def _norm_email(email: str) -> str:
+    clean = (email or "").strip().lower()
+    if clean and "@" not in clean:
+        clean += "@gmail.com"
+    return clean
+
+
+def allocate_emulator_for_email(email: str):
+    """Tìm 1 máy A12 đang rảnh & sạch (hoặc đã có/được giữ riêng cho đúng email này); nếu bận/đã có mail khác thì tự tạo máy A12 mới."""
+    clean = _norm_email(email)
+
+    with BUSY_LOCK:
+        items = list_devices_and_accounts()
+        # Ưu tiên máy đang mở đã có sẵn đúng tài khoản này hoặc đang giữ chờ xác nhận cho đúng tài khoản này
+        for it in items:
+            ser = it.get("serial")
+            if not it.get("started") or not ser or ser in BUSY_SERIALS:
+                continue
+            accs = [a.lower() for a in (it.get("accounts") or [])]
+            reserved = PENDING_SERIAL_EMAIL.get(ser)
+            if clean and (clean in accs or reserved == clean):
+                BUSY_SERIALS.add(ser)
+                PENDING_SERIAL_EMAIL[ser] = clean
+                return ser
+        # Tiếp theo: chọn máy đang mở chưa có tài khoản nào, không bị giữ cho mail khác và đang rảnh
+        for it in items:
+            ser = it.get("serial")
+            if not it.get("started") or not ser or ser in BUSY_SERIALS:
+                continue
+            if not (it.get("accounts") or []) and ser not in PENDING_SERIAL_EMAIL:
+                BUSY_SERIALS.add(ser)
+                if clean:
+                    PENDING_SERIAL_EMAIL[ser] = clean
+                return ser
+
+    add_log(f"[*] Không có máy trống rảnh cho {clean or 'tài khoản'} — tự động tạo máy A12 mới (ROOT + Google One)...", "Queue")
+    serial = create_android12_env()
+    if serial:
+        with BUSY_LOCK:
+            BUSY_SERIALS.add(serial)
+            if clean:
+                PENDING_SERIAL_EMAIL[serial] = clean
+    return serial
+
+
 def run_emulator_auto_flow(serial: str, email: str, password: str, secret: str, idx: int = 0, run_trials: bool = True):
-    add_log(f"[*] Bắt đầu quy trình cho {email or '(không có email)'} trên {serial}...", serial)
-    ensure_connected(serial)
-
-    if email and password:
-        ok = do_login(serial, email, password, secret)
-        if not ok:
-            add_log("[!] Quy trình tạm dừng ở bước đăng nhập — xử lý xong trên giả lập rồi bấm Trial.", serial)
+    clean = _norm_email(email)
+    try:
+        if not serial:
+            serial = allocate_emulator_for_email(email)
+        if not serial:
+            add_log(f"[X] Không tạo/khởi động được môi trường A12 cho {email}.", "Queue")
             return
-    else:
-        add_log("[!] Thiếu email hoặc mật khẩu.", serial)
-        return
 
-    if run_trials:
-        time.sleep(2.0)
-        run_pro_trials_one(serial, 27042 + idx, scan_only=False)
+        add_log(f"[*] Bắt đầu quy trình cho {clean or '(không có email)'} trên {serial}...", serial)
+        ensure_connected(serial)
+        g1_check = run_adb("shell", "pm", "path", "com.google.android.apps.subscriptions.red", serial=serial, timeout=8).stdout
+        if "package:" not in g1_check:
+            add_log("[*] Chưa thấy Google One trên máy — đang cài từ backup_apk...", serial)
+            install_google_one(serial)
 
-    mark_email_finished(email)
-    add_log(f"[OK] Hoàn tất quy trình cho {email} trên {serial}!", serial)
+        if email and password:
+            ok = do_login(serial, email, password, secret)
+            if not ok:
+                if clean:
+                    with BUSY_LOCK:
+                        PENDING_SERIAL_EMAIL[serial] = clean
+                add_log(f"[!] Giữ nguyên máy {serial} cho {clean} để bạn tự xác nhận (không bỏ qua & không gán mail khác vào máy này).", serial)
+                return
+        else:
+            add_log("[!] Thiếu email hoặc mật khẩu.", serial)
+            return
+
+        if run_trials:
+            time.sleep(2.0)
+            run_pro_trials_one(serial, 27042 + idx, scan_only=False)
+
+        mark_email_finished(email)
+        add_log(f"[OK] Hoàn tất quy trình cho {email} trên {serial}!", serial)
+    finally:
+        with BUSY_LOCK:
+            if serial:
+                BUSY_SERIALS.discard(serial)
+            if clean:
+                ACTIVE_EMAILS.discard(clean)
 
 
 def run_emulator_auto_queue(target_creds, target_serials=None, workers: int = 2, run_trials: bool = False):
     AUTO_FLOW_STOP.clear()
-    if not target_serials:
-        target_serials = [it["serial"] for it in list_devices_and_accounts() if (it.get("started") or it.get("online"))]
-    if not target_serials:
-        add_log("[X] Không có tab giả lập nào đang mở trên MuMu! Hãy mở tab trước rồi bấm chạy.", "Queue")
+    deduped = []
+    seen = set()
+    with BUSY_LOCK:
+        for email, pw, secret in target_creds:
+            clean = _norm_email(email)
+            if not clean or clean in seen or clean in ACTIVE_EMAILS:
+                continue
+            seen.add(clean)
+            ACTIVE_EMAILS.add(clean)
+            deduped.append((email, pw, secret))
+
+    if not deduped:
+        add_log("[!] Không có Gmail mới nào để chạy (hoặc các Gmail này đang chạy rồi).", "Queue")
         return
 
-    if len(target_creds) > len(target_serials):
-        add_log(
-            f"[!] Có {len(target_creds)} Gmail nhưng chỉ có {len(target_serials)} tab đang mở — chỉ chạy {len(target_serials)} Gmail đầu (không tự mở thêm tab).",
-            "Queue",
-        )
-
-    pairs = list(zip(target_serials, target_creds))
-    total = len(pairs)
-    workers = max(1, min(int(workers or 2), 5, total or 1))
-    add_log(f"[*] Bắt đầu {workers} luồng cho {total} Gmail ↔ {total} tab đang mở: {', '.join(s for s, _ in pairs)}", "Queue")
+    total = len(deduped)
+    workers = max(1, min(int(workers or total), 5, total))
+    add_log(f"[*] Bắt đầu {workers} luồng độc lập cho {total} Gmail (1 máy = 1 Gmail, không lẫn nhau)...", "Queue")
 
     q = queue.Queue()
-    for idx, pair in enumerate(pairs):
-        q.put((idx, pair))
+    for idx, cred in enumerate(deduped):
+        q.put((idx, cred))
 
     def _worker(wid: int):
         while not AUTO_FLOW_STOP.is_set():
             try:
-                idx, (serial, (email, pw, secret)) = q.get_nowait()
+                idx, (email, pw, secret) = q.get_nowait()
             except queue.Empty:
                 break
             try:
-                add_log(f"[*] [Luồng {wid}] {email} → {serial}", "Queue")
-                run_emulator_auto_flow(serial, email, pw, secret, idx=idx, run_trials=run_trials)
+                add_log(f"[*] [Luồng {wid}] Xử lý {email}...", "Queue")
+                run_emulator_auto_flow("", email, pw, secret, idx=idx, run_trials=run_trials)
             finally:
                 q.task_done()
 
@@ -1039,7 +1162,7 @@ HTML_PAGE = """<!doctype html>
           <span style="font-size:12px;color:var(--muted);">Dán 1 hoặc nhiều dòng: <code>email|matkhau|2fa</code></span>
         </div>
         <div style="margin-bottom:10px;">
-          <textarea id="creds" oninput="updateCredCount()" placeholder="1 Gmail = 1 tab đang mở trên MuMu (dính Captcha tự chờ check • đăng nhập xong tự xóa dòng)&#10;vd: abc@gmail.com|MatKhau123|xxxx xxxx xxxx ..."></textarea>
+          <textarea id="creds" oninput="updateCredCount()" placeholder="Tự lấy máy trống rảnh hoặc tự tạo A12 mới (ROOT + Google One) nếu máy cũ đang bận/đã có mail&#10;vd: abc@gmail.com|MatKhau123|xxxx xxxx xxxx ..."></textarea>
         </div>
         <div class="row" style="margin-bottom:10px;">
           <button class="purple" onclick="runEmulatorAutoFlow(false, false)">⚡ Quy trình 1: Đăng nhập</button>
@@ -1146,6 +1269,10 @@ function updateCredCount() {
   const cnt = raw.split(/\\r?\\n/).filter(x => x.trim()).length;
   const el = document.getElementById('statCreds');
   if (el) el.textContent = cnt;
+  const wEl = document.getElementById('autoWorkers');
+  if (wEl && cnt > 0) {
+    wEl.value = Math.min(5, cnt);
+  }
 }
 
 function selectAll(flag) {
@@ -1504,7 +1631,12 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/rotate_a12":
             threading.Thread(target=rotate_android12_env, args=(serials,), daemon=True).start()
         elif p == "/api/delete_mumu":
-            threading.Thread(target=delete_mumu_instances, args=(serials, indices), daemon=True).start()
+            def _del_mumu():
+                delete_mumu_instances(serials, indices)
+                with BUSY_LOCK:
+                    for s in serials:
+                        PENDING_SERIAL_EMAIL.pop(s, None)
+            threading.Thread(target=_del_mumu, daemon=True).start()
         elif p == "/api/login":
             if not creds:
                 add_log("[!] Chưa nhập tài khoản (email|matkhau|2fa).")
@@ -1526,7 +1658,14 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/clear_one":
             run_parallel(lambda pair: (ensure_connected(pair[1]), run_adb("shell", "am", "force-stop", "com.google.android.apps.subscriptions.red", serial=pair[1]), add_log("Google One: " + run_adb("shell", "pm", "clear", "com.google.android.apps.subscriptions.red", serial=pair[1]).stdout.strip(), pair[1])))
         elif p == "/api/remove_account":
-            run_parallel(lambda pair: (ensure_connected(pair[1]), remove_accounts_flow(pair[1]), add_log("[OK] Đã gỡ tài khoản.", pair[1])))
+            def _rm_i(pair):
+                _, s = pair
+                ensure_connected(s)
+                remove_accounts_flow(s)
+                with BUSY_LOCK:
+                    PENDING_SERIAL_EMAIL.pop(s, None)
+                add_log("[OK] Đã gỡ tài khoản.", s)
+            run_parallel(_rm_i)
         elif p == "/api/clean_all":
             def _clean_i(pair):
                 _, s = pair
@@ -1536,6 +1675,8 @@ class Handler(BaseHTTPRequestHandler):
                 run_adb("shell", "am", "force-stop", "com.google.android.apps.subscriptions.red", serial=s)
                 add_log("Google One: " + run_adb("shell", "pm", "clear", "com.google.android.apps.subscriptions.red", serial=s).stdout.strip(), s)
                 remove_accounts_flow(s)
+                with BUSY_LOCK:
+                    PENDING_SERIAL_EMAIL.pop(s, None)
                 add_log("[OK] Đã dọn sạch tất cả.", s)
             run_parallel(_clean_i)
         elif p == "/api/open_accounts":
