@@ -1237,6 +1237,10 @@ def run_pro_trials_one(serial: str, frida_port: int, scan_only: bool, _already_l
         if not ensure_adb_root(serial):
             add_log(f"[X] Máy {serial} chưa kết nối ADB — hãy bật máy hoặc bấm Làm mới.", serial)
             return
+        g1_check = run_adb("shell", "pm", "path", "com.google.android.apps.subscriptions.red", serial=serial, timeout=8).stdout or ""
+        if "package:" not in g1_check:
+            add_log("[*] Máy này chưa cài Google One — tự động cài đặt từ backup_apk...", serial)
+            install_google_one(serial)
         add_log(f"[*] Đang khởi động CH Play & Google One ({label})...", serial)
         run_adb("shell", "monkey", "-p", "com.android.vending", "-c", "android.intent.category.LAUNCHER", "1", serial=serial, timeout=10)
         time.sleep(2.5)
