@@ -819,13 +819,6 @@ def do_login(serial: str, email: str, password: str, secret: str):
         add_log(f"[OK] Tài khoản {email} đã đăng nhập sẵn trên máy!", serial)
         return True
 
-    # Nếu máy này đã từng vướng lỗi/xác minh ở lần chạy trước => TUYỆT ĐỐI KHÔNG đẩy làm lại từ đầu!
-    with BUSY_LOCK:
-        held_for = MANUAL_HOLD_SERIALS.get(serial)
-    if held_for:
-        add_log(f"[!] Máy đang giữ ở bước xử lý thủ công cho {held_for} — giữ nguyên màn hình, chờ bạn hoàn tất...", serial)
-        return _wait_manual_login_passively(serial, email)
-
     if AUTO_FLOW_STOP.is_set():
         return False
 
@@ -856,6 +849,7 @@ def do_login(serial: str, email: str, password: str, secret: str):
         add_log("[*] Màn hình đăng nhập đang mở sẵn — tiếp tục trên màn hình hiện tại.", serial)
 
     last_screen = ""
+    wait_msg_screen = ""
     email_done = False
     pw_done = False
     totp_choose_done = False
@@ -894,11 +888,19 @@ def do_login(serial: str, email: str, password: str, secret: str):
             add_log(f"→ Bước: {screen_vi}", serial)
             last_screen = screen
 
-        # Vướng xác minh / sai mật khẩu / captcha => khóa giữ màn hình 100%, chuyển sang chờ ngầm
-        if screen in ("MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT", "WRONG_PASSWORD"):
-            msg = "[X] Sai mật khẩu — giữ nguyên màn hình để bạn tự sửa (không làm lại từ đầu)." if screen == "WRONG_PASSWORD" else f"[!] Vướng xác minh ({screen}) — giữ nguyên màn hình để bạn tự xác nhận..."
-            add_log(msg, serial)
-            return _wait_manual_login_passively(serial, email)
+        # Sai mật khẩu => báo lỗi rõ và thoát ngay để không kẹt hàng đợi
+        if screen == "WRONG_PASSWORD":
+            add_log("[X] Sai mật khẩu — dừng tài khoản này (giữ nguyên màn hình để bạn sửa nếu cần).", serial)
+            return False
+
+        # Vướng xác minh / captcha / prompt => chờ ngay trong vòng lặp để khi bạn xử lý xong thì TỰ CHẠY TIẾP bước kế tiếp!
+        if screen in ("MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT"):
+            if wait_msg_screen != screen:
+                add_log(f"[!] Đang ở bước {screen_vi} — chờ bạn xác nhận trên giả lập (xong sẽ tự chạy tiếp)...", serial)
+                wait_msg_screen = screen
+            time.sleep(2.5)
+            continue
+        wait_msg_screen = ""
 
         if screen == "CHECKING_INFO":
             time.sleep(2.0)
@@ -907,9 +909,8 @@ def do_login(serial: str, email: str, password: str, secret: str):
         if screen == "UNKNOWN":
             if email_done or pw_done:
                 unknown_after_submit += 1
-                if unknown_after_submit >= 4:
-                    add_log("[!] Gặp màn hình phụ lạ sau khi nhập thông tin — giữ nguyên để bạn kiểm tra...", serial)
-                    return _wait_manual_login_passively(serial, email)
+                if unknown_after_submit == 4:
+                    add_log("[!] Gặp màn hình phụ lạ sau khi nhập thông tin — đang chờ kiểm tra...", serial)
                 time.sleep(2.5)
                 continue
             step += 1
@@ -940,13 +941,14 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 add_log(f"Đã nhập email: {email}", serial)
                 time.sleep(3.0)
             else:
-                # Đợi thêm 1 nhịp phòng trang tải chậm; nếu vẫn kẹt ở Email thì khóa giữ nguyên màn hình luôn!
+                # Đợi thêm 1 nhịp phòng trang tải chậm; nếu vẫn kẹt ở Email thì báo và chờ kiểm tra
                 time.sleep(2.5)
                 nodes2 = dump_ui_nodes(serial)
                 scr2, _, _, _ = _detect_login_screen(nodes2, email)
                 if scr2 == "EMAIL_INPUT":
-                    add_log("[!] Không qua được bước Email (kiểm tra lại tài khoản/captcha) — giữ nguyên màn hình!", serial)
-                    return _wait_manual_login_passively(serial, email)
+                    add_log("[!] Chưa qua được bước Email (kiểm tra lại tài khoản/captcha) — đang chờ...", serial)
+                    email_done = False
+                    time.sleep(2.5)
             continue
 
         if screen == "PASSWORD_INPUT" and edit_pt:
@@ -967,9 +969,12 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 time.sleep(2.5)
                 nodes2 = dump_ui_nodes(serial)
                 scr2, _, _, _ = _detect_login_screen(nodes2, email)
-                if scr2 in ("PASSWORD_INPUT", "WRONG_PASSWORD"):
-                    add_log("[!] Chưa qua được bước Mật khẩu — giữ nguyên màn hình để bạn tự kiểm tra!", serial)
-                    return _wait_manual_login_passively(serial, email)
+                if scr2 == "WRONG_PASSWORD":
+                    add_log("[X] Sai mật khẩu — dừng tài khoản này.", serial)
+                    return False
+                if scr2 == "PASSWORD_INPUT":
+                    add_log("[!] Chưa qua được bước Mật khẩu — đang chờ kiểm tra...", serial)
+                    time.sleep(2.5)
             continue
 
         if screen == "TOTP_CHOOSE":
@@ -979,8 +984,10 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 totp_choose_done = True
                 time.sleep(2.5)
             else:
-                add_log("[!] Cần chọn phương thức 2FA thủ công — giữ nguyên chờ bạn...", serial)
-                return _wait_manual_login_passively(serial, email)
+                if wait_msg_screen != "TOTP_CHOOSE":
+                    add_log("[!] Cần chọn phương thức 2FA thủ công — chờ bạn chọn trên giả lập...", serial)
+                    wait_msg_screen = "TOTP_CHOOSE"
+                time.sleep(2.5)
             continue
 
         if screen == "TOTP_INPUT":
@@ -990,8 +997,10 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 totp_done = True
                 time.sleep(3.0)
             else:
-                add_log("[!] Chờ xác nhận 2FA trên giả lập...", serial)
-                return _wait_manual_login_passively(serial, email)
+                if wait_msg_screen != "TOTP_INPUT":
+                    add_log("[!] Đang chờ nhập/xác nhận mã 2FA trên giả lập...", serial)
+                    wait_msg_screen = "TOTP_INPUT"
+                time.sleep(2.5)
             continue
 
         if screen == "CONSENT":
@@ -1051,8 +1060,8 @@ def allocate_emulator_for_email(email: str):
         return None
     clean = _norm_email(email)
 
+    items = list_devices_and_accounts()
     with BUSY_LOCK:
-        items = list_devices_and_accounts()
         # Ưu tiên máy đang mở đã có sẵn đúng tài khoản này hoặc đang giữ chờ xác nhận cho đúng tài khoản này
         for it in items:
             ser = it.get("serial")
@@ -1175,6 +1184,8 @@ def run_emulator_auto_flow(serial: str, email: str, password: str, secret: str, 
 
         mark_email_finished(email)
         add_log(f"[OK] Hoàn tất quy trình cho {email}!", serial)
+    except Exception as e:
+        add_log(f"[X] Lỗi quy trình đăng nhập: {e}", serial or "Queue")
     finally:
         if locked_dev and serial:
             _release_device(serial)
