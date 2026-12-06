@@ -42,6 +42,8 @@ BUSY_SERIALS = set()
 PENDING_SERIAL_EMAIL = {}  # serial -> normalized email (giữ máy khi chờ xác nhận thủ công)
 ACTIVE_EMAILS = set()      # các email đang chạy trong hàng đợi
 AUTO_FLOW_STOP = threading.Event()
+RUNNING_PROCS = set()
+RUNNING_PROCS_LOCK = threading.Lock()
 FINISHED_BROWSER_EVENTS = []
 FINISHED_BROWSER_SEQ = 0
 
@@ -211,12 +213,15 @@ def center_of(bounds: str):
 
 def tap_text(serial: str, text_match: str, exact=False):
     for n in dump_ui_nodes(serial):
-        t = n.attrib.get("text", "")
-        if (exact and t == text_match) or (not exact and text_match.lower() in t.lower()):
-            pt = center_of(n.attrib.get("bounds", ""))
-            if pt:
-                run_adb("shell", "input", "tap", str(pt[0]), str(pt[1]), serial=serial)
-                return True
+        for attr in ("text", "content-desc"):
+            t = n.attrib.get(attr, "")
+            if not t:
+                continue
+            if (exact and t == text_match) or (not exact and text_match.lower() in t.lower()):
+                pt = center_of(n.attrib.get("bounds", ""))
+                if pt:
+                    run_adb("shell", "input", "tap", str(pt[0]), str(pt[1]), serial=serial)
+                    return True
     return False
 
 
@@ -276,6 +281,7 @@ def list_devices_and_accounts():
             "serial": serial,
             "port": serial.split(":")[-1] if ":" in serial else serial,
             "accounts": online_map.get(serial, []),
+            "pending_email": PENDING_SERIAL_EMAIL.get(serial, ""),
             "index": info.get("index", ""),
             "name": info.get("name", ""),
             "android": info.get("android", ""),
@@ -313,22 +319,32 @@ def install_google_one(serial: str):
     add_log(r.stdout.strip() or r.stderr.strip(), serial)
 
 
-def create_android12_env():
+def create_android12_env(reserve_email: str = ""):
     if not os.path.exists(MUMU_MGR):
         add_log("[X] Không tìm thấy MuMuManager.exe")
-        return
+        return None
+    expected_serial = None
     with MUMU_CREATE_LOCK:
         add_log("[*] Đang tạo tab giả lập Android 12 mới...")
         res = run_mumu("create", "-n", "1", "--version", "12", timeout=60)
         if not res or res.returncode != 0:
             add_log(f"[X] Tạo máy thất bại: {res.stderr if res else ''}")
-            return
+            return None
         try:
             created = json.loads(res.stdout)
             new_idx = next(iter(created.keys()))
         except Exception:
             add_log(f"[!] Không đọc được index máy mới: {res.stdout}")
-            return
+            return None
+
+        if reserve_email:
+            try:
+                expected_serial = f"127.0.0.1:{16384 + int(new_idx) * 32}"
+                with BUSY_LOCK:
+                    BUSY_SERIALS.add(expected_serial)
+                    PENDING_SERIAL_EMAIL[expected_serial] = reserve_email
+            except Exception:
+                expected_serial = None
 
         add_log(f"[*] Đã tạo Tab {new_idx} (Android 12). Đang bật ROOT & cấu hình...")
         run_mumu(
@@ -364,8 +380,20 @@ def create_android12_env():
             break
 
     if not serial:
+        if expected_serial:
+            with BUSY_LOCK:
+                BUSY_SERIALS.discard(expected_serial)
+                PENDING_SERIAL_EMAIL.pop(expected_serial, None)
         add_log(f"[!] Tab {new_idx} khởi động quá lâu, hãy kiểm tra thủ công.")
-        return
+        return None
+
+    if reserve_email:
+        with BUSY_LOCK:
+            if expected_serial and expected_serial != serial:
+                BUSY_SERIALS.discard(expected_serial)
+                PENDING_SERIAL_EMAIL.pop(expected_serial, None)
+            BUSY_SERIALS.add(serial)
+            PENDING_SERIAL_EMAIL[serial] = reserve_email
 
     add_log(f"[OK] Tab {new_idx} đã boot xong tại {serial}!", serial)
     for _ in range(15):
@@ -529,8 +557,15 @@ def _find_next_button(nodes):
 
 
 def _detect_login_screen(nodes, email: str):
-    """Nhận diện màn hình đăng nhập hiện tại trên giả lập."""
-    texts = [n.attrib.get("text", "").strip() for n in nodes if (n.attrib.get("text") or "").strip()]
+    """Nhận diện màn hình đăng nhập hiện tại trên giả lập (đọc cả text lẫn content-desc của WebView)."""
+    texts = []
+    for n in nodes:
+        t = (n.attrib.get("text") or "").strip()
+        d = (n.attrib.get("content-desc") or "").strip()
+        if t:
+            texts.append(t)
+        if d and d != t:
+            texts.append(d)
     joined = " | ".join(texts)
     low = joined.lower()
 
@@ -540,10 +575,6 @@ def _detect_login_screen(nodes, email: str):
         return "RECAPTCHA", joined, None, None
     if "checking info" in low or "đang kiểm tra thông tin" in low:
         return "CHECKING_INFO", joined, None, None
-    if "google authenticator" in low:
-        return "TOTP_CHOOSE", joined, None, None
-    if "check your" in low or "tap yes" in low or "kiểm tra điện thoại" in low:
-        return "PROMPT_WAIT", joined, None, None
 
     edit_pt = None
     is_id_field = False
@@ -559,18 +590,45 @@ def _detect_login_screen(nodes, email: str):
 
     next_pt = _find_next_button(nodes)
 
+    # Ưu tiên nhận diện Google Authenticator:
+    # - Có ô EditText + chữ "authenticator" => màn nhập mã 6 số Authenticator (TOTP_INPUT)
+    # - Có chữ "google authenticator" nhưng KHÔNG có ô EditText => màn chọn phương thức (TOTP_CHOOSE)
+    if "authenticator" in low and edit_pt:
+        return "TOTP_INPUT", joined, edit_pt, next_pt
+    if "google authenticator" in low and not edit_pt:
+        return "TOTP_CHOOSE", joined, None, None
+
+    # Các màn hình xác thực / khôi phục / vướng bảo mật (SĐT, email khôi phục, mã SMS, passkey, v.v.):
+    # Tuyệt đối KHÔNG tự điền hay bấm bất cứ nút gì — giữ nguyên để người dùng tự xác minh.
+    manual_verify_kws = (
+        "verify it's you", "verify it’s you", "xác minh danh tính", "xác minh đó là bạn",
+        "confirm your recovery", "xác nhận email khôi phục", "recovery email", "email khôi phục",
+        "recovery phone", "số điện thoại khôi phục", "enter a phone number", "nhập số điện thoại",
+        "phone number", "số điện thoại", "get a verification code", "nhận mã xác minh",
+        "verification code", "mã xác minh", "6-digit code", "mã gồm 6 chữ số",
+        "get a code", "gửi mã", "text message", "tin nhắn", "call me", "gọi cho tôi",
+        "try another way", "thử cách khác", "confirm your identity", "unusual activity",
+        "hoạt động bất thường", "couldn't sign you in", "không thể đăng nhập",
+        "couldn't find your google account", "không tìm thấy tài khoản",
+        "passkey", "khóa truy cập", "security key", "khóa bảo mật", "backup code", "mã dự phòng",
+        "2-step verification", "xác minh 2 bước",
+    )
+    if any(k in low for k in manual_verify_kws):
+        if not is_id_field and not any(k in low for k in ("email or phone", "email hoặc số điện thoại")):
+            return "MANUAL_VERIFY", joined, None, None
+
+    if "check your" in low or "tap yes" in low or "kiểm tra điện thoại" in low:
+        return "PROMPT_WAIT", joined, None, None
+
     if any(k in low for k in ("show password", "hiện mật khẩu", "enter your password", "nhập mật khẩu")) and edit_pt:
         return "PASSWORD_INPUT", joined, edit_pt, next_pt
 
     if is_id_field or (
-        edit_pt and any(k in low for k in ("sign in", "đăng nhập", "email or phone", "email hoặc số điện thoại", "forgot email", "bạn quên địa chỉ email"))
+        edit_pt and any(k in low for k in ("email or phone", "email hoặc số điện thoại", "forgot email", "bạn quên địa chỉ email"))
     ):
         return "EMAIL_INPUT", joined, edit_pt, next_pt
 
-    if edit_pt and any(k in low for k in ("2-step", "xác minh 2 bước", "authenticator", "enter code", "nhập mã", "verification code", "mã xác minh")):
-        return "TOTP_INPUT", joined, edit_pt, next_pt
-
-    if any(k in texts for k in ("I agree", "Tôi đồng ý", "Don't turn on", "MORE", "ACCEPT")):
+    if any(k in texts for k in ("I agree", "Tôi đồng ý", "MORE", "ACCEPT")):
         return "CONSENT", joined, None, None
 
     if not edit_pt and ("sign in to find the latest" in low or any(t.lower() in ("sign in", "đăng nhập") for t in texts)):
@@ -587,10 +645,15 @@ def do_login(serial: str, email: str, password: str, secret: str):
         add_log(f"[OK] Tài khoản {email} đã có sẵn trên máy — chạy quy trình luôn!", serial)
         return True
 
-    # Chỉ bỏ qua ADD_ACCOUNT_SETTINGS nếu đang ở sẵn màn nhập email/pass/2FA/consent
+    # Không mở đè ADD_ACCOUNT_SETTINGS nếu máy đang ở sẵn luồng đăng nhập / xác minh Google
     cur_nodes = dump_ui_nodes(serial)
-    cur_screen, _, _, _ = _detect_login_screen(cur_nodes, email)
-    if cur_screen not in ("EMAIL_INPUT", "PASSWORD_INPUT", "TOTP_CHOOSE", "TOTP_INPUT", "CONSENT"):
+    cur_screen, cur_joined, _, _ = _detect_login_screen(cur_nodes, email)
+    in_gms_auth = any("com.google.android.gms" in (n.attrib.get("package") or "") for n in cur_nodes)
+    active_screens = (
+        "EMAIL_INPUT", "PASSWORD_INPUT", "TOTP_CHOOSE", "TOTP_INPUT",
+        "CONSENT", "MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT", "CHECKING_INFO", "WRONG_PASSWORD",
+    )
+    if cur_screen not in active_screens and not (in_gms_auth and email.lower() in cur_joined.lower()):
         add_log(f"Mở màn hình đăng nhập Google cho {email}...", serial)
         run_adb(
             "shell",
@@ -607,13 +670,17 @@ def do_login(serial: str, email: str, password: str, secret: str):
         time.sleep(2.5)
 
     last_screen = ""
+    prev_logged_manual = ""
     email_done = False
     pw_done = False
+    totp_choose_done = False
     totp_done = False
+    unknown_after_submit = 0
 
-    for step in range(120):
+    step = 0
+    while step < 120:
         if AUTO_FLOW_STOP.is_set():
-            add_log("[!] Đã dừng theo lệnh dừng hàng đợi.", serial)
+            add_log("[!] Đã dừng theo lệnh dừng quy trình.", serial)
             return False
 
         if has_google_account(serial, email):
@@ -626,25 +693,47 @@ def do_login(serial: str, email: str, password: str, secret: str):
             add_log(f"[Màn hình: {screen}]" + (f" ({joined[:90]})" if screen == "UNKNOWN" and joined else ""), serial)
             last_screen = screen
 
-        if screen == "WRONG_PASSWORD":
-            add_log("[X] Sai mật khẩu!", serial)
-            return False
+        # Mọi trường hợp vướng xác minh / sai mật khẩu / captcha / chờ điện thoại:
+        # Giữ nguyên màn hình 100%, KHÔNG bấm hay điền gì thêm, chờ người dùng tự xử lý trên giả lập.
+        if screen in ("MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT", "WRONG_PASSWORD"):
+            if screen != prev_logged_manual:
+                msg = "[X] Sai mật khẩu — giữ nguyên màn hình để bạn tự kiểm tra/nhập lại..." if screen == "WRONG_PASSWORD" else f"[!] Vướng bước xác minh ({screen}) — giữ nguyên không thao tác, chờ bạn tự xác minh..."
+                add_log(msg, serial)
+                prev_logged_manual = screen
+            time.sleep(3.0)
+            continue
 
-        if screen == "SIGN_IN_BTN":
+        if screen == "CHECKING_INFO":
+            time.sleep(2.5)
+            continue
+
+        if screen == "UNKNOWN":
+            if email_done or pw_done:
+                unknown_after_submit += 1
+                if unknown_after_submit >= 3 and prev_logged_manual != "UNKNOWN_HOLD":
+                    add_log("[!] Màn hình lạ sau khi nhập thông tin — giữ nguyên không thao tác để bạn kiểm tra...", serial)
+                    prev_logged_manual = "UNKNOWN_HOLD"
+                time.sleep(3.0)
+                continue
+            step += 1
+            time.sleep(2.5)
+            continue
+
+        unknown_after_submit = 0
+        prev_logged_manual = ""
+
+        if screen == "SIGN_IN_BTN" and not email_done:
+            step += 1
             if tap_text(serial, "Sign in", exact=True) or tap_text(serial, "Đăng nhập", exact=True):
                 add_log("Đã bấm Sign in → chờ mở màn hình nhập email...", serial)
             time.sleep(2.5)
             continue
 
-        if screen in ("CHECKING_INFO", "RECAPTCHA", "PROMPT_WAIT", "UNKNOWN"):
-            time.sleep(2.5)
-            continue
-
         if screen == "EMAIL_INPUT" and edit_pt:
             if not email_done:
+                step += 1
                 run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
                 time.sleep(0.7)
-                # Xóa nhanh nếu ô đang có chữ cũ
                 run_adb("shell", "input", "keyevent", "123", serial=serial)
                 run_adb("shell", "input", "text", email, serial=serial)
                 time.sleep(0.5)
@@ -654,17 +743,18 @@ def do_login(serial: str, email: str, password: str, secret: str):
                     run_adb("shell", "input", "keyevent", "66", serial=serial)
                 email_done = True
                 add_log(f"Đã điền email ({email}) → chờ chuyển màn...", serial)
-                time.sleep(2.5)
+                time.sleep(3.0)
             else:
-                # Nếu vẫn kẹt ở EMAIL_INPUT sau khi bấm Next, thử bấm Next lại
-                if next_pt:
-                    run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
-                email_done = False
-                time.sleep(2.0)
+                # Đã điền email 1 lần mà vẫn ở màn này (vướng lỗi mail/captcha ẩn) => giữ nguyên chờ người dùng!
+                if prev_logged_manual != "EMAIL_HOLD":
+                    add_log("[!] Đã nhập email nhưng chưa qua màn — giữ nguyên không bấm lại để bạn tự kiểm tra...", serial)
+                    prev_logged_manual = "EMAIL_HOLD"
+                time.sleep(3.0)
             continue
 
         if screen == "PASSWORD_INPUT" and edit_pt:
             if not pw_done:
+                step += 1
                 run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
                 time.sleep(0.7)
                 safe_pw = password.replace("'", "'\\''")
@@ -678,39 +768,52 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 add_log("Đã điền mật khẩu → chờ chuyển màn...", serial)
                 time.sleep(3.0)
             else:
-                time.sleep(2.5)
+                if prev_logged_manual != "PW_HOLD":
+                    add_log("[!] Đã nhập mật khẩu nhưng chưa qua màn — giữ nguyên chờ bạn tự kiểm tra...", serial)
+                    prev_logged_manual = "PW_HOLD"
+                time.sleep(3.0)
             continue
 
         if screen == "TOTP_CHOOSE":
-            if secret:
+            if secret and not totp_choose_done:
+                step += 1
                 add_log("Chọn phương thức Google Authenticator...", serial)
                 tap_text(serial, "Google Authenticator")
+                totp_choose_done = True
                 time.sleep(2.5)
             else:
-                add_log("[!] Cần chọn/nhập 2FA thủ công (chưa có secret).", serial)
+                if prev_logged_manual != "TOTP_CHOOSE_HOLD":
+                    add_log("[!] Cần chọn phương thức 2FA thủ công — giữ nguyên chờ bạn...", serial)
+                    prev_logged_manual = "TOTP_CHOOSE_HOLD"
                 time.sleep(3.0)
             continue
 
         if screen == "TOTP_INPUT":
             if secret and not totp_done:
+                step += 1
                 fill_totp(serial, secret)
                 totp_done = True
                 time.sleep(3.0)
             else:
+                if prev_logged_manual != "TOTP_HOLD":
+                    add_log("[!] Chờ xác nhận 2FA trên giả lập...", serial)
+                    prev_logged_manual = "TOTP_HOLD"
                 time.sleep(3.0)
             continue
 
         if screen == "CONSENT":
-            for btn in ("I agree", "Tôi đồng ý", "Don't turn on", "MORE", "ACCEPT"):
+            step += 1
+            for btn in ("I agree", "Tôi đồng ý", "MORE", "ACCEPT"):
                 if tap_text(serial, btn, exact=True):
                     add_log(f"Đã bấm {btn}", serial)
                     time.sleep(2.5)
                     break
             continue
 
+        step += 1
         time.sleep(2.0)
 
-    add_log(f"[X] Hết thời gian chờ đăng nhập {email}.", serial)
+    add_log(f"[X] Hết thời gian chờ mở màn đăng nhập {email}.", serial)
     return False
 
 
@@ -733,6 +836,19 @@ def _norm_email(email: str) -> str:
     if clean and "@" not in clean:
         clean += "@gmail.com"
     return clean
+
+
+def _frida_port_for_serial(serial: str, fallback_idx: int = 0) -> int:
+    """Gắn mỗi cổng giả lập một frida-port cố định riêng biệt để không bao giờ đụng cổng."""
+    if serial and ":" in serial:
+        try:
+            p = int(serial.rsplit(":", 1)[1])
+            if p >= 16384 and (p - 16384) % 32 == 0:
+                return 27042 + ((p - 16384) // 32)
+            return 27100 + (p % 500)
+        except ValueError:
+            pass
+    return 27042 + fallback_idx
 
 
 def allocate_emulator_for_email(email: str):
@@ -763,8 +879,8 @@ def allocate_emulator_for_email(email: str):
                     PENDING_SERIAL_EMAIL[ser] = clean
                 return ser
 
-    add_log(f"[*] Không có máy trống rảnh cho {clean or 'tài khoản'} — tự động tạo máy A12 mới (ROOT + Google One)...", "Queue")
-    serial = create_android12_env()
+    add_log(f"[*] Không có máy trống đang bật cho {clean or 'tài khoản'} — tự động tạo máy A12 mới (ROOT + Google One)...", "Queue")
+    serial = create_android12_env(reserve_email=clean)
     if serial:
         with BUSY_LOCK:
             BUSY_SERIALS.add(serial)
@@ -803,7 +919,7 @@ def run_emulator_auto_flow(serial: str, email: str, password: str, secret: str, 
 
         if run_trials:
             time.sleep(2.0)
-            run_pro_trials_one(serial, 27042 + idx, scan_only=False)
+            run_pro_trials_one(serial, _frida_port_for_serial(serial, idx), scan_only=False)
 
         mark_email_finished(email)
         add_log(f"[OK] Hoàn tất quy trình cho {email} trên {serial}!", serial)
@@ -896,16 +1012,22 @@ def run_pro_trials_one(serial: str, frida_port: int, scan_only: bool):
         encoding="utf-8",
         errors="replace",
     )
-    for line in proc.stdout:
-        add_log(line.rstrip(), serial)
-    rc = proc.wait()
-    add_log(f"Kết thúc (exit={rc})", serial)
+    with RUNNING_PROCS_LOCK:
+        RUNNING_PROCS.add(proc)
+    try:
+        for line in proc.stdout:
+            add_log(line.rstrip(), serial)
+        rc = proc.wait()
+        add_log(f"Kết thúc (exit={rc})", serial)
+    finally:
+        with RUNNING_PROCS_LOCK:
+            RUNNING_PROCS.discard(proc)
 
 
 def run_pro_trials_parallel(serials, scan_only: bool):
     def _worker(pair):
         idx, serial = pair
-        run_pro_trials_one(serial, 27042 + idx, scan_only)
+        run_pro_trials_one(serial, _frida_port_for_serial(serial, idx), scan_only)
 
     with ThreadPoolExecutor(max_workers=max(1, len(serials))) as ex:
         list(ex.map(_worker, enumerate(serials)))
@@ -928,7 +1050,7 @@ def fix_and_retry_one(serial: str, frida_port: int):
 def fix_and_retry_parallel(serials):
     def _worker(pair):
         idx, serial = pair
-        fix_and_retry_one(serial, 27042 + idx)
+        fix_and_retry_one(serial, _frida_port_for_serial(serial, idx))
 
     with ThreadPoolExecutor(max_workers=max(1, len(serials))) as ex:
         list(ex.map(_worker, enumerate(serials)))
@@ -943,18 +1065,17 @@ HTML_PAGE = """<!doctype html>
 <style>
   :root {
     --bg: #070b14;
-    --surface: #0f1624;
-    --surface-2: #151e30;
-    --border: rgba(148,163,184,0.14);
-    --border-hi: rgba(59,130,246,0.45);
-    --text: #f1f5f9;
-    --muted: #8b9bb4;
+    --surface: #0f172a;
+    --surface-2: #1e293b;
+    --border: rgba(148,163,184,0.16);
+    --border-hi: rgba(59,130,246,0.55);
+    --text: #f8fafc;
+    --muted: #94a3b8;
     --accent: #3b82f6;
-    --accent-2: #6366f1;
     --green: #10b981;
     --red: #ef4444;
     --amber: #f59e0b;
-    --cyan: #38bdf8;
+    --radius: 14px;
     --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
   }
   * { box-sizing: border-box; }
@@ -962,56 +1083,72 @@ HTML_PAGE = """<!doctype html>
     margin: 0;
     min-height: 100vh;
     background:
-      radial-gradient(900px 420px at 10% -10%, rgba(59,130,246,0.16), transparent 60%),
-      radial-gradient(700px 380px at 95% 0%, rgba(139,92,246,0.14), transparent 55%),
+      radial-gradient(900px 400px at 8% -10%, rgba(16,185,129,0.12), transparent 60%),
+      radial-gradient(800px 380px at 95% 0%, rgba(59,130,246,0.14), transparent 55%),
       var(--bg);
     color: var(--text);
     font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-    padding: 20px 22px 32px;
+    padding: 16px 20px 28px;
   }
-  .shell { max-width: 1320px; margin: 0 auto; display: grid; gap: 16px; }
+  .shell { max-width: 1360px; margin: 0 auto; display: grid; gap: 14px; }
 
-  /* Header */
+  /* Header + Quick Guide */
   .topbar {
     display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-    background: linear-gradient(135deg, rgba(21,30,48,0.92), rgba(15,22,36,0.92));
+    background: rgba(15,23,42,0.92);
     border: 1px solid var(--border);
     border-radius: 16px;
-    padding: 16px 20px;
-    backdrop-filter: blur(12px);
-    box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+    padding: 14px 18px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.3);
   }
-  .brand { display: flex; align-items: center; gap: 14px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
   .logo {
-    width: 42px; height: 42px; border-radius: 12px;
-    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
-    display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff;
-    box-shadow: 0 6px 20px rgba(99,102,241,0.38);
+    width: 40px; height: 40px; border-radius: 11px;
+    background: linear-gradient(135deg, #10b981, #3b82f6);
+    display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff;
   }
-  .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 700; }
   .brand p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
-  .stats { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .stats { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .pill {
-    display: inline-flex; align-items: center; gap: 7px;
-    background: rgba(7,11,20,0.7); border: 1px solid var(--border);
+    display: inline-flex; align-items: center; gap: 6px;
+    background: rgba(7,11,20,0.75); border: 1px solid var(--border);
     padding: 6px 12px; border-radius: 999px; font-size: 12.5px; color: var(--muted);
   }
-  .pill b { color: var(--text); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(16,185,129,0.2); animation: pulse 2s infinite; }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+  .pill b { color: var(--text); font-family: var(--mono); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(16,185,129,0.22); }
 
-  /* 2-column main layout */
-  .grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(360px, 0.95fr); gap: 16px; align-items: start; }
-  @media (max-width: 1020px) { .grid { grid-template-columns: 1fr; } }
-  .col { display: grid; gap: 12px; }
+  .steps-strip {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+  }
+  @media (max-width: 900px) { .steps-strip { grid-template-columns: 1fr; } }
+  .step-item {
+    display: flex; align-items: center; gap: 10px;
+    background: rgba(15,23,42,0.65); border: 1px solid var(--border);
+    border-radius: 12px; padding: 9px 13px; font-size: 12.5px; color: #cbd5e1;
+  }
+  .step-num {
+    width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
+    background: rgba(59,130,246,0.2); color: #60a5fa;
+    display: grid; place-items: center; font-weight: 700; font-size: 12px;
+  }
+
+  /* Main 2-column grid */
+  .grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(380px, 0.95fr); gap: 14px; align-items: start; }
+  @media (max-width: 1040px) { .grid { grid-template-columns: 1fr; } }
+  .col { display: grid; gap: 14px; }
 
   /* Cards */
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 14px 16px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.24);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+  }
+  .card.primary-card {
+    border-color: rgba(16,185,129,0.32);
+    background: linear-gradient(180deg, rgba(16,185,129,0.05) 0%, var(--surface) 90px);
   }
   .card-head {
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
@@ -1019,11 +1156,7 @@ HTML_PAGE = """<!doctype html>
   }
   .card-title {
     display: flex; align-items: center; gap: 8px;
-    font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #cbd5e1;
-  }
-  .step-badge {
-    width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center;
-    background: rgba(59,130,246,0.16); color: #60a5fa; font-size: 12px; font-weight: 700;
+    font-size: 14.5px; font-weight: 700; color: #f1f5f9;
   }
 
   /* Buttons */
@@ -1032,81 +1165,116 @@ HTML_PAGE = """<!doctype html>
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     border: 1px solid transparent; border-radius: 10px;
     padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
-    color: #fff; background: linear-gradient(180deg, #3b82f6, #2563eb);
-    transition: transform .08s ease, filter .15s ease, box-shadow .15s ease, border-color .15s ease;
-    box-shadow: 0 2px 8px rgba(37,99,235,0.25);
+    color: #fff; background: #2563eb;
+    transition: filter .15s ease, transform .08s ease, border-color .15s ease;
   }
-  button:hover { filter: brightness(1.08); transform: translateY(-1px); }
-  button:active { transform: translateY(0); }
-  button.sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+  button:hover { filter: brightness(1.1); }
+  button:active { transform: scale(0.99); }
+  button.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
   button.green { background: linear-gradient(180deg, #10b981, #059669); box-shadow: 0 4px 14px rgba(16,185,129,0.28); }
-  button.purple { background: linear-gradient(180deg, #8b5cf6, #7c3aed); box-shadow: 0 4px 14px rgba(139,92,246,0.28); }
-  button.amber { background: linear-gradient(180deg, #f59e0b, #d97706); color: #0b0f19; box-shadow: 0 4px 14px rgba(245,158,11,0.24); }
-  button.red { background: linear-gradient(180deg, #ef4444, #dc2626); box-shadow: 0 4px 14px rgba(239,68,68,0.24); }
-  button.ghost {
-    background: var(--surface-2); color: #cbd5e1; border-color: var(--border); box-shadow: none;
-  }
-  button.ghost:hover { border-color: rgba(148,163,184,0.35); color: #fff; }
-  button.hero { padding: 12px 18px; font-size: 14px; border-radius: 12px; }
+  button.purple { background: linear-gradient(180deg, #6366f1, #4f46e5); }
+  button.amber { background: linear-gradient(180deg, #f59e0b, #d97706); color: #090d16; font-weight: 700; }
+  button.red { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.38); }
+  button.red:hover { background: #dc2626; color: #fff; }
+  button.ghost { background: rgba(30,41,59,0.75); color: #cbd5e1; border-color: var(--border); }
+  button.ghost:hover { border-color: rgba(148,163,184,0.4); color: #fff; }
+  button.hero { padding: 12px 18px; font-size: 14px; border-radius: 11px; }
 
-  /* Device list */
-  .dev-list { display: grid; gap: 8px; }
-  .dev-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    background: rgba(7,11,20,0.65); border: 1px solid var(--border);
-    border-radius: 12px; padding: 10px 13px; cursor: pointer;
-    transition: border-color .15s ease, background .15s ease;
-  }
-  .dev-item:hover { border-color: rgba(148,163,184,0.3); background: rgba(21,30,48,0.75); }
-  .dev-item.active { border-color: var(--border-hi); background: rgba(59,130,246,0.08); }
-  .dev-left { display: flex; align-items: center; gap: 10px; }
-  .dev-item input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
-  .serial { font-family: var(--mono); font-size: 13px; font-weight: 700; color: #fff; }
-  .chip {
-    font-size: 11.5px; padding: 3px 8px; border-radius: 6px;
-    background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.14);
-  }
-  .chip.acc { background: rgba(56,189,248,0.12); color: #38bdf8; border-color: rgba(56,189,248,0.25); font-weight: 600; }
-  .chip.empty { color: var(--muted); }
-
-  /* Inputs & TOTP */
+  /* Inputs & Stepper */
   textarea {
-    width: 100%; min-height: 76px;
-    background: rgba(7,11,20,0.8); color: #f8fafc;
-    border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 12px; font-size: 12.5px; font-family: var(--mono); line-height: 1.5;
+    width: 100%; min-height: 92px;
+    background: #070b14; color: #f8fafc;
+    border: 1px solid rgba(148,163,184,0.24); border-radius: 11px;
+    padding: 11px 13px; font-size: 13px; font-family: var(--mono); line-height: 1.55;
     resize: vertical; outline: none; transition: border-color .15s ease, box-shadow .15s ease;
   }
-  textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(59,130,246,0.18); }
+  textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(16,185,129,0.16); }
+
+  .worker-box {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: #070b14; border: 1px solid var(--border); border-radius: 11px;
+    padding: 4px 6px; height: 44px;
+  }
+  .worker-box span { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
+  .worker-box button { width: 28px; height: 32px; padding: 0; border-radius: 7px; font-size: 15px; }
+  .worker-box input {
+    width: 30px; background: transparent; color: #38bdf8; border: none;
+    font-family: var(--mono); font-weight: 700; font-size: 14px; text-align: center; outline: none;
+  }
+  input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+
+  /* Device list */
+  .dev-list { display: grid; gap: 9px; }
+  .dev-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: #090e1a; border: 1px solid var(--border);
+    border-radius: 12px; padding: 11px 14px; cursor: pointer;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .dev-item:hover { border-color: rgba(148,163,184,0.34); }
+  .dev-item.active { border-color: var(--border-hi); background: rgba(59,130,246,0.07); }
+  .dev-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .dev-item input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; margin: 0; }
+  .dev-title { font-weight: 700; font-size: 13.5px; color: #f8fafc; }
+  .dev-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .chip {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.16);
+  }
+  .chip.acc { background: rgba(16,185,129,0.14); color: #34d399; border-color: rgba(16,185,129,0.3); font-weight: 600; }
+  .chip.pending { background: rgba(245,158,11,0.15); color: #fbbf24; border-color: rgba(245,158,11,0.35); font-weight: 600; }
+  .chip.empty { color: var(--muted); }
+
+  .bulk-bar {
+    margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+
+  /* Advanced panel */
+  details.adv-panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 18px; }
+  details.adv-panel summary { cursor: pointer; font-size: 13.5px; font-weight: 600; color: var(--muted); user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; }
+  details.adv-panel summary:hover { color: var(--text); }
+  details.adv-panel summary::-webkit-details-marker { display: none; }
+  details.adv-panel summary::after { content: "▾ Mở rộng"; font-size: 12px; }
+  details.adv-panel[open] summary::after { content: "▴ Thu gọn"; }
+  details.adv-panel[open] .adv-body { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 10px; }
+
   .totp-box {
     display: inline-flex; align-items: center; gap: 8px;
-    background: rgba(7,11,20,0.85); border: 1px solid rgba(16,185,129,0.3);
-    border-radius: 10px; padding: 6px 12px; cursor: pointer;
+    background: #070b14; border: 1px solid rgba(16,185,129,0.32);
+    border-radius: 9px; padding: 5px 12px; cursor: pointer;
   }
-  .totp-code { font-family: var(--mono); font-size: 17px; font-weight: 800; letter-spacing: 2px; color: #34d399; }
+  .totp-code { font-family: var(--mono); font-size: 16px; font-weight: 800; letter-spacing: 2px; color: #34d399; }
   .totp-rem { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
-
-  /* Action grid */
   .action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
   .action-grid button { width: 100%; padding: 8px 10px; font-size: 12.5px; }
 
-  /* Console terminal */
-  .console-card { position: sticky; top: 18px; display: flex; flex-direction: column; height: calc(100vh - 125px); min-height: 520px; }
+  /* Right Console + Filter Tabs */
+  .console-card { position: sticky; top: 16px; display: flex; flex-direction: column; height: calc(100vh - 115px); min-height: 520px; }
+  .filter-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .ftab {
+    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    background: #090e1a; color: var(--muted); border: 1px solid var(--border);
+  }
+  .ftab.active { background: rgba(59,130,246,0.2); color: #60a5fa; border-color: rgba(59,130,246,0.45); }
   .terminal {
-    flex: 1; background: #04070f; border: 1px solid var(--border); border-radius: 12px;
-    padding: 12px 14px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+    flex: 1; background: #050811; border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.6;
   }
   .log-line { white-space: pre-wrap; word-break: break-word; padding: 1px 0; color: #cbd5e1; }
   .log-ok { color: #34d399; }
+  .log-banner {
+    color: #ecfdf5; background: rgba(16,185,129,0.18); border-left: 3px solid #10b981;
+    padding: 4px 8px; margin: 3px 0; border-radius: 4px; font-weight: 700;
+  }
   .log-err { color: #f87171; }
   .log-warn { color: #fbbf24; }
   .log-info { color: #60a5fa; }
-  .log-ts { color: #475569; margin-right: 4px; }
+  .log-ts { color: #475569; margin-right: 5px; }
 
-  /* Toast */
   .toast {
     position: fixed; right: 22px; bottom: 22px; z-index: 99;
-    background: #1e293b; color: #f8fafc; border: 1px solid rgba(59,130,246,0.45);
+    background: #1e293b; color: #f8fafc; border: 1px solid rgba(59,130,246,0.5);
     padding: 10px 16px; border-radius: 12px; font-size: 13px; font-weight: 500;
     box-shadow: 0 12px 30px rgba(0,0,0,0.45);
     opacity: 0; transform: translateY(10px); pointer-events: none; transition: all .2s ease;
@@ -1121,106 +1289,117 @@ HTML_PAGE = """<!doctype html>
       <div class="logo">G1</div>
       <div>
         <h1>Google AI Pro Trial Manager</h1>
-        <p>Điều khiển giả lập MuMu song song • Tạo máy Android 12 sạch • Tự bật ADB Root</p>
+        <p>Tự động 1 máy = 1 tài khoản • Có xác minh sẽ tự dừng chờ • Chạy song song độc lập</p>
       </div>
     </div>
     <div class="stats">
-      <span class="pill"><span class="dot"></span> Server Online</span>
-      <span class="pill">Cổng chạy: <b id="statOnline">0</b></span>
-      <span class="pill">Đang chọn: <b id="statSelected">0</b></span>
-      <span class="pill">Hàng chờ: <b id="statCreds">0</b></span>
+      <span class="pill"><span class="dot"></span> Đang hoạt động</span>
+      <span class="pill">Máy đang bật: <b id="statOnline">0</b></span>
+      <span class="pill">Tài khoản chờ: <b id="statCreds">0</b></span>
     </div>
   </header>
 
+  <div class="steps-strip">
+    <div class="step-item"><span class="step-num">1</span><span>Dán 1 hoặc nhiều dòng <code>email|matkhau|2fa</code> vào ô bên dưới</span></div>
+    <div class="step-item"><span class="step-num">2</span><span>Bấm <b>Chạy Tự Động</b> (nếu hỏi SĐT/xác minh, tự bấm trên giả lập)</span></div>
+    <div class="step-item"><span class="step-num">3</span><span>Khi Pop hiện <b>US$0.00</b> trên giả lập → bấm <b>Đăng ký</b> (lỗi thì bấm <b>Fix lỗi</b>)</span></div>
+  </div>
+
   <main class="grid">
     <div class="col">
-      <!-- 1. Devices & Environment -->
-      <section class="card">
+      <!-- BƯỚC 1: NHẬP TÀI KHOẢN & CHẠY TỰ ĐỘNG -->
+      <section class="card primary-card">
         <div class="card-head">
-          <div class="card-title"><span class="step-badge">1</span> Thiết bị & Môi trường Android 12</div>
+          <div class="card-title">🚀 Bảng Chạy Tự Động</div>
           <div class="row">
-            <button class="sm ghost" onclick="selectAll(true)">Chọn tất cả</button>
-            <button class="sm ghost" onclick="selectAll(false)">Bỏ chọn</button>
-            <button class="sm" onclick="refreshDevices()">↻ Làm mới</button>
+            <span id="credHint" style="font-size:12px;color:var(--muted);">Chưa dán tài khoản</span>
+            <button class="sm ghost" onclick="clearCredsBox()">Xóa trắng ô</button>
           </div>
         </div>
-        <div class="row" style="margin-bottom:12px;">
-          <button class="purple" onclick="createAndroid12()">＋ Tạo máy Android 12 mới (ROOT + One)</button>
-          <button class="amber" onclick="rotateAndroid12()">🔄 Đổi máy mới (Xóa cũ → Tạo A12 mới)</button>
-          <button class="ghost" onclick="shutdownSelected()">⏹ Đóng cổng đã chọn</button>
-          <button class="red" onclick="deleteSelected()">🗑 Xóa máy đã chọn</button>
+        <div style="margin-bottom:12px;">
+          <textarea id="creds" oninput="updateCredCount()" placeholder="Dán danh sách tài khoản (mỗi dòng 1 nick):&#10;email1@gmail.com|MatKhau123|ma_2fa_neu_co&#10;email2@gmail.com|MatKhau456|ma_2fa_neu_co"></textarea>
         </div>
+        <div class="row">
+          <button class="green hero" style="flex:1.6;" onclick="runEmulatorAutoFlow(false, true)">🚀 Chạy Tự Động (Đăng nhập → Mở Pop)</button>
+          <button class="purple hero" style="flex:1;" onclick="runEmulatorAutoFlow(false, false)">🔑 Chỉ Đăng nhập</button>
+          <div class="worker-box" title="Số luồng chạy cùng lúc (tự khớp theo số dòng)">
+            <span>Luồng</span>
+            <button class="ghost" type="button" onclick="stepWorkers(-1)">−</button>
+            <input type="number" id="autoWorkers" value="1" min="1" max="5">
+            <button class="ghost" type="button" onclick="stepWorkers(1)">＋</button>
+          </div>
+          <button class="red hero" onclick="stopAutoFlow()">⏹ Dừng</button>
+        </div>
+      </section>
+
+      <!-- BƯỚC 2: DANH SÁCH MÁY GIẢ LẬP -->
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title">📱 Danh sách Máy Giả Lập</div>
+          <div class="row">
+            <button class="sm purple" onclick="createAndroid12()">＋ Tạo thêm máy A12</button>
+            <button class="sm ghost" onclick="refreshDevices()">↻ Làm mới</button>
+          </div>
+        </div>
+
         <div id="devList" class="dev-list">
-          <div style="color:var(--muted);font-size:13px;">Đang quét thiết bị ADB...</div>
+          <div style="color:var(--muted);font-size:13px;">Đang quét thiết bị...</div>
         </div>
-      </section>
 
-      <!-- 2. Flow 1: Login -->
-      <section class="card">
-        <div class="card-head">
-          <div class="card-title"><span class="step-badge">2</span> Quy trình 1: Đăng nhập Google</div>
-          <span style="font-size:12px;color:var(--muted);">Dán 1 hoặc nhiều dòng: <code>email|matkhau|2fa</code></span>
-        </div>
-        <div style="margin-bottom:10px;">
-          <textarea id="creds" oninput="updateCredCount()" placeholder="Tự lấy máy trống rảnh hoặc tự tạo A12 mới (ROOT + Google One) nếu máy cũ đang bận/đã có mail&#10;vd: abc@gmail.com|MatKhau123|xxxx xxxx xxxx ..."></textarea>
-        </div>
-        <div class="row" style="margin-bottom:10px;">
-          <button class="purple" onclick="runEmulatorAutoFlow(false, false)">⚡ Quy trình 1: Đăng nhập</button>
-          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#cbd5e1;background:rgba(7,11,20,0.8);border:1px solid var(--border);border-radius:10px;padding:6px 10px;">
-            Luồng:
-            <input type="number" id="autoWorkers" value="2" min="1" max="5" style="width:40px;background:transparent;color:#38bdf8;border:none;font-family:var(--mono);font-weight:700;font-size:13px;outline:none;text-align:center;">
-          </label>
-          <button class="green" onclick="runEmulatorAutoFlow(true, false)">▶ Đăng nhập 1 Gmail đầu</button>
-          <button class="red sm" onclick="stopAutoFlow()">⏹ Dừng</button>
-        </div>
-        <div class="row">
-          <button class="ghost sm" onclick="doAction('/api/fill_totp', null, 'Đang điền mã 2FA...')">🔑 Điền 2FA vào ô hiện tại</button>
-          <button class="ghost sm" onclick="getTotp()">Lấy mã 2FA</button>
-          <div class="totp-box" onclick="getTotp()" title="Bấm để lấy & copy mã 2FA">
-            <span class="totp-code" id="totp">------</span>
-            <span class="totp-rem" id="totpRem"></span>
+        <div class="bulk-bar">
+          <div class="row" style="gap:6px;">
+            <button class="sm ghost" onclick="selectAll(true)">Chọn hết</button>
+            <button class="sm ghost" onclick="selectAll(false)">Bỏ chọn</button>
+            <span style="font-size:12px;color:var(--muted);">Đã tích: <b id="statSelected" style="color:#fff;">0</b></span>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button class="sm green" onclick="doAction('/api/run_trials', {scan:false}, 'Đang mở Pop thanh toán cho các máy đã chọn...')">💳 Mở Pop (đã tích)</button>
+            <button class="sm amber" onclick="doAction('/api/fix_and_retry', null, 'Đang xóa cache & chạy lại các máy đã tích...')">🛠 Fix lỗi (đã tích)</button>
+            <button class="sm ghost" onclick="doAction('/api/clean_all', null, 'Đang dọn sạch các máy đã tích...')">🧹 Dọn sạch</button>
+            <button class="sm ghost" onclick="shutdownSelected()">⏹ Tắt</button>
+            <button class="sm red" onclick="deleteSelected()">🗑 Xóa</button>
           </div>
         </div>
       </section>
 
-      <!-- 3. Flow 2: Payment Popup -->
-      <section class="card">
-        <div class="card-head">
-          <div class="card-title"><span class="step-badge">3</span> Quy trình 2: Mở Pop Thanh Toán (Google AI Pro Trial)</div>
-          <span style="font-size:12px;color:var(--muted);">Chạy song song độc lập từng cổng (mỗi cổng 1 frida-port riêng)</span>
+      <!-- BƯỚC 3: CÔNG CỤ PHỤ (THU GỌN) -->
+      <details class="adv-panel">
+        <summary><span>⚙ Công cụ phụ &amp; Lấy mã 2FA thủ công</span></summary>
+        <div class="adv-body">
+          <div class="row">
+            <button class="ghost sm" onclick="runEmulatorAutoFlow(true, true)">▶ Chạy thử 1 dòng đầu</button>
+            <button class="ghost sm" onclick="doAction('/api/fill_totp', null, 'Đang điền mã 2FA...')">🔑 Tự gõ 2FA vào máy chọn</button>
+            <button class="ghost sm" onclick="getTotp()">Copy mã 2FA</button>
+            <div class="totp-box" onclick="getTotp()" title="Bấm để lấy & copy mã 2FA của dòng đầu">
+              <span class="totp-code" id="totp">------</span>
+              <span class="totp-rem" id="totpRem"></span>
+            </div>
+          </div>
+          <div class="action-grid">
+            <button class="ghost" onclick="doAction('/api/run_trials', {scan:true}, 'Đang quét SKU (--scan)...')">🔍 Chỉ kiểm tra gói (--scan)</button>
+            <button class="ghost" onclick="rotateAndroid12()">🔄 Xóa máy cũ → Tạo mới</button>
+            <button class="ghost" onclick="doAction('/api/remove_account', null, 'Đang gỡ tài khoản...')">👤 Chỉ gỡ tài khoản</button>
+            <button class="ghost" onclick="doAction('/api/clear_play', null, 'Đang xóa DL Play Store...')">Xóa cache CH Play</button>
+            <button class="ghost" onclick="doAction('/api/clear_one', null, 'Đang xóa DL Google One...')">Xóa cache Google One</button>
+            <button class="ghost" onclick="doAction('/api/open_payments', null, 'Đang mở Hồ sơ thanh toán...')">💳 Mở trang Thanh toán</button>
+            <button class="ghost" onclick="doAction('/api/open_accounts', null, 'Đang mở Settings → TK...')">⚙ Mở Cài đặt tài khoản</button>
+            <button class="ghost" onclick="doAction('/api/install_backup', null, 'Đang cài APK Backup...')">📦 Cài lại Google One/Play</button>
+          </div>
         </div>
-        <div class="row">
-          <button class="green hero" style="flex:1;" onclick="doAction('/api/run_trials', {scan:false}, 'Đang chạy Quy trình 2 (Mở Pop thanh toán)...')">▶ Quy trình 2: Mở Pop Thanh Toán</button>
-          <button class="amber hero" style="flex:1;" onclick="doAction('/api/fix_and_retry', null, 'Đang xóa cache Play/One & chạy lại...')">🛠 Fix lỗi (Xóa cache &amp; Chạy lại)</button>
-          <button class="ghost hero" style="flex:1;" onclick="doAction('/api/run_trials', {scan:true}, 'Đang quét SKU (--scan)...')">🔍 Chỉ quét SKU (--scan)</button>
-        </div>
-      </section>
-
-      <!-- 4. Clean & Tools -->
-      <section class="card">
-        <div class="card-head">
-          <div class="card-title"><span class="step-badge">4</span> Dọn dẹp & Tiện ích nhanh (Song song)</div>
-        </div>
-        <div class="action-grid">
-          <button class="red" onclick="doAction('/api/clean_all', null, 'Đang dọn sạch tất cả...')">🧹 Dọn sạch TẤT CẢ</button>
-          <button class="amber" onclick="doAction('/api/remove_account', null, 'Đang gỡ tài khoản Google...')">👤 Gỡ TK Google</button>
-          <button class="ghost" onclick="doAction('/api/clear_play', null, 'Đang xóa dữ liệu Play Store...')">Xóa DL Play Store</button>
-          <button class="ghost" onclick="doAction('/api/clear_one', null, 'Đang xóa dữ liệu Google One...')">Xóa DL Google One</button>
-          <button class="ghost" onclick="doAction('/api/open_payments', null, 'Đang mở Hồ sơ thanh toán...')">💳 Mở Hồ sơ thanh toán</button>
-          <button class="ghost" onclick="doAction('/api/open_accounts', null, 'Đang mở Settings → Tài khoản...')">⚙ Mở Settings → TK</button>
-          <button class="ghost" onclick="doAction('/api/install_backup', null, 'Đang cài lại APK Backup...')">📦 Cài lại APK Backup</button>
-        </div>
-      </section>
+      </details>
     </div>
 
-    <!-- Right column: Sticky live terminal -->
+    <!-- CỘT PHẢI: NHẬT KÝ CÓ BỘ LỌC THEO MÁY -->
     <aside class="card console-card">
-      <div class="card-head">
-        <div class="card-title">💻 Nhật ký hoạt động trực tiếp</div>
+      <div class="card-head" style="margin-bottom:8px;">
+        <div class="card-title">💻 Nhật ký trực tiếp</div>
         <div class="row">
           <button class="sm ghost" onclick="copyLogs()">Copy</button>
           <button class="sm ghost" onclick="clearLogs()">Xóa log</button>
         </div>
+      </div>
+      <div id="logFilters" class="filter-tabs">
+        <button class="ftab active" onclick="setLogFilter('')">Tất cả</button>
       </div>
       <div id="logs" class="terminal"></div>
     </aside>
@@ -1232,6 +1411,7 @@ HTML_PAGE = """<!doctype html>
 <script>
 let checkedSet = new Set();
 let rawLogs = [];
+let currentLogFilter = '';
 let toastTimer = null;
 
 function showToast(msg) {
@@ -1255,6 +1435,19 @@ function getSelectedSerials() {
   return Array.from(document.querySelectorAll('.dev-chk:checked')).map(el => el.value);
 }
 
+function stepWorkers(delta) {
+  const wEl = document.getElementById('autoWorkers');
+  const cur = parseInt(wEl.value, 10) || 1;
+  wEl.value = Math.min(5, Math.max(1, cur + delta));
+}
+
+function clearCredsBox() {
+  const ta = document.getElementById('creds');
+  if (!ta.value.trim()) return;
+  ta.value = '';
+  updateCredCount();
+}
+
 function updateStats() {
   const all = document.querySelectorAll('.dev-chk');
   const online = document.querySelectorAll('.dev-chk[data-started="1"]');
@@ -1269,9 +1462,14 @@ function updateCredCount() {
   const cnt = raw.split(/\\r?\\n/).filter(x => x.trim()).length;
   const el = document.getElementById('statCreds');
   if (el) el.textContent = cnt;
+  const hint = document.getElementById('credHint');
   const wEl = document.getElementById('autoWorkers');
-  if (wEl && cnt > 0) {
-    wEl.value = Math.min(5, cnt);
+  if (cnt > 0) {
+    const w = Math.min(5, cnt);
+    if (wEl) wEl.value = w;
+    if (hint) hint.textContent = `Đã nhập ${cnt} tài khoản → chạy ${w} luồng`;
+  } else {
+    if (hint) hint.textContent = 'Chưa dán tài khoản';
   }
 }
 
@@ -1284,97 +1482,115 @@ function selectAll(flag) {
 }
 
 async function refreshDevices() {
-  const prev = getSelectedSerials();
-  if (prev.length) checkedSet = new Set(prev);
-  const d = await api('/api/devices', {});
-  const box = document.getElementById('devList');
-  box.innerHTML = '';
-  const items = d.items || [];
-  if (!items.length) {
-    box.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:8px 2px;">Không có giả lập nào đang chạy. Bấm <b>＋ Tạo máy Android 12 mới</b> để khởi tạo.</div>';
-    updateStats();
-    return;
-  }
-  items.forEach((it, idx) => {
-    const isChecked = checkedSet.size ? checkedSet.has(it.serial) : (it.started && idx === 0);
-    if (isChecked) checkedSet.add(it.serial);
-    const hasAcc = it.accounts && it.accounts.length > 0;
-    const accHtml = hasAcc
-      ? `<span class="chip acc">${escHtml(it.accounts.join(', '))}</span>`
-      : `<span class="chip empty">${it.started ? 'Chưa đăng nhập' : 'Đang tắt'}</span>`;
-    const statusDot = it.started
-      ? `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#10b981;box-shadow:0 0 8px #10b981;"></span>`
-      : `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#64748b;"></span>`;
-    const tabMeta = it.index !== '' ? `Tab ${it.index} • A${it.android || '12'}` : (it.name || 'ADB');
-    const portLabel = it.port ? `Cổng ${it.port}` : it.serial;
-    const toggleBtn = it.started
-      ? `<button class="sm ghost" onclick="event.preventDefault();event.stopPropagation();shutdownPort('${it.index}','${it.serial}')">⏹ Đóng cổng</button>
-         <button class="sm green" onclick="event.preventDefault();event.stopPropagation();runTrialPort('${it.serial}')">▶ Trial</button>`
-      : `<button class="sm purple" onclick="event.preventDefault();event.stopPropagation();launchPort('${it.index}','${it.serial}')">▶ Mở cổng</button>`;
-    const delBtn = `<button class="sm red" onclick="event.preventDefault();event.stopPropagation();deletePort('${it.index}','${it.serial}')">🗑 Xóa</button>`;
-
-    const row = document.createElement('label');
-    row.className = 'dev-item' + (isChecked ? ' active' : '');
-    if (!it.started) row.style.opacity = '0.78';
-    row.innerHTML = `
-      <div class="dev-left" style="flex-wrap:wrap;">
-        <input type="checkbox" class="dev-chk" data-started="${it.started ? '1' : '0'}" value="${it.serial}" ${isChecked ? 'checked' : ''}>
-        ${statusDot}
-        <span class="serial">${escHtml(portLabel)}</span>
-        <span class="chip">${escHtml(tabMeta)}</span>
-        ${accHtml}
-      </div>
-      <div class="row" style="gap:6px;">
-        ${toggleBtn}
-        ${delBtn}
-      </div>
-    `;
-    const cb = row.querySelector('.dev-chk');
-    cb.addEventListener('change', () => {
-      if (cb.checked) checkedSet.add(cb.value); else checkedSet.delete(cb.value);
+  try {
+    const prev = getSelectedSerials();
+    if (prev.length) checkedSet = new Set(prev);
+    const d = await api('/api/devices', {});
+    const box = document.getElementById('devList');
+    box.innerHTML = '';
+    const items = d.items || [];
+    if (!items.length) {
+      box.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:10px 4px;">Chưa có máy giả lập nào. Bạn cứ dán tài khoản bấm <b>Chạy Tự Động</b> (hệ thống tự tạo máy) hoặc bấm <b>＋ Tạo thêm máy A12</b>.</div>';
       updateStats();
+      return;
+    }
+    items.forEach((it, idx) => {
+      const isChecked = checkedSet.size ? checkedSet.has(it.serial) : (it.started && idx === 0);
+      if (isChecked) checkedSet.add(it.serial);
+      const hasAcc = it.accounts && it.accounts.length > 0;
+      const accHtml = hasAcc
+        ? `<span class="chip acc">✓ ${escHtml(it.accounts.join(', '))}</span>`
+        : (it.pending_email
+            ? `<span class="chip pending">⏳ Đang giữ: ${escHtml(it.pending_email)}</span>`
+            : `<span class="chip empty">${it.started ? 'Máy trống (Sẵn sàng)' : 'Đang tắt'}</span>`);
+      const statusDot = it.started
+        ? `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#10b981;box-shadow:0 0 8px #10b981;"></span>`
+        : `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#64748b;"></span>`;
+      const tabTitle = it.index !== '' ? `Máy Tab ${it.index}` : (it.name || 'Máy ADB');
+      const portSub = it.port ? `:${it.port}` : it.serial;
+      const actionsHtml = it.started
+        ? `<button class="sm green" title="Mở bảng thanh toán Google AI Pro" onclick="event.preventDefault();event.stopPropagation();runTrialPort('${it.serial}')">💳 Mở Pop</button>
+           <button class="sm amber" title="Xóa cache CH Play + Google One rồi mở lại Pop" onclick="event.preventDefault();event.stopPropagation();fixPort('${it.serial}')">🛠 Fix lỗi</button>
+           <button class="sm ghost" title="Gỡ tài khoản & xóa sạch dữ liệu máy này" onclick="event.preventDefault();event.stopPropagation();cleanPort('${it.serial}')">🧹 Dọn</button>
+           <button class="sm ghost" title="Tắt máy giả lập này" onclick="event.preventDefault();event.stopPropagation();shutdownPort('${it.index}','${it.serial}')">⏹ Tắt</button>`
+        : `<button class="sm purple" onclick="event.preventDefault();event.stopPropagation();launchPort('${it.index}','${it.serial}')">▶ Bật máy</button>`;
+      const delBtn = `<button class="sm red" title="Xóa hẳn tab giả lập này" onclick="event.preventDefault();event.stopPropagation();deletePort('${it.index}','${it.serial}')">🗑</button>`;
+
+      const row = document.createElement('label');
+      row.className = 'dev-item' + (isChecked ? ' active' : '');
+      if (!it.started) row.style.opacity = '0.72';
+      row.innerHTML = `
+        <div class="dev-left">
+          <input type="checkbox" class="dev-chk" data-started="${it.started ? '1' : '0'}" value="${it.serial}" ${isChecked ? 'checked' : ''}>
+          ${statusDot}
+          <span class="dev-title">${escHtml(tabTitle)}</span>
+          <span class="dev-sub">${escHtml(portSub)}</span>
+          ${accHtml}
+        </div>
+        <div class="row" style="gap:6px;">
+          ${actionsHtml}
+          ${delBtn}
+        </div>
+      `;
+      const cb = row.querySelector('.dev-chk');
+      cb.addEventListener('change', () => {
+        if (cb.checked) checkedSet.add(cb.value); else checkedSet.delete(cb.value);
+        updateStats();
+      });
+      box.appendChild(row);
     });
-    box.appendChild(row);
-  });
-  updateStats();
+    updateStats();
+  } catch (e) {}
 }
 
 async function launchPort(index, serial) {
-  showToast('Đang mở cổng ' + (index !== '' ? ('Tab ' + index) : serial) + '...');
+  showToast('Đang bật ' + (index !== '' ? ('Máy Tab ' + index) : serial) + '...');
   await api('/api/launch_mumu', {indices: index !== '' ? [index] : [], serials: [serial]});
-  setTimeout(refreshDevices, 8000);
+  setTimeout(refreshDevices, 7000);
 }
 
 async function shutdownPort(index, serial) {
-  showToast('Đang đóng cổng ' + (index !== '' ? ('Tab ' + index) : serial) + '...');
+  showToast('Đang tắt ' + (index !== '' ? ('Máy Tab ' + index) : serial) + '...');
   await api('/api/shutdown_mumu', {indices: index !== '' ? [index] : [], serials: [serial]});
-  setTimeout(refreshDevices, 3000);
+  setTimeout(refreshDevices, 2500);
 }
 
 async function shutdownSelected() {
   const serials = getSelectedSerials();
-  if (!serials.length) { showToast('Hãy tích chọn cổng cần đóng.'); return; }
-  showToast('Đang đóng các cổng đã chọn...');
+  if (!serials.length) { showToast('Hãy tích chọn ít nhất 1 máy.'); return; }
+  showToast('Đang tắt các máy đã chọn...');
   await api('/api/shutdown_mumu', {serials});
-  setTimeout(refreshDevices, 3000);
+  setTimeout(refreshDevices, 2500);
 }
 
 async function runTrialPort(serial) {
-  showToast('Đang chạy Trial trên cổng ' + serial + '...');
+  showToast('Đang mở Pop thanh toán trên ' + serial + '...');
   await api('/api/run_trials', {serials: [serial], scan: false});
 }
 
+async function fixPort(serial) {
+  showToast('Đang xóa cache & mở lại Pop trên ' + serial + '...');
+  await api('/api/fix_and_retry', {serials: [serial]});
+}
+
+async function cleanPort(serial) {
+  if (!confirm('Dọn sạch CH Play, Google One và gỡ tài khoản trên máy ' + serial + '?')) return;
+  showToast('Đang dọn sạch máy ' + serial + '...');
+  await api('/api/clean_all', {serials: [serial]});
+  setTimeout(refreshDevices, 4000);
+}
+
 async function deletePort(index, serial) {
-  if (!confirm('Xóa vĩnh viễn tab giả lập ' + (index !== '' ? ('Tab ' + index + ' (' + serial + ')') : serial) + '?')) return;
-  showToast('Đang xóa...');
+  if (!confirm('Xóa vĩnh viễn ' + (index !== '' ? ('Máy Tab ' + index + ' (' + serial + ')') : serial) + '?')) return;
+  showToast('Đang xóa máy...');
   await api('/api/delete_mumu', {indices: index !== '' ? [index] : [], serials: [serial]});
   setTimeout(refreshDevices, 3000);
 }
 
 async function createAndroid12() {
-  showToast('Đang tạo tab Android 12 mới (ROOT + Google One)...');
+  showToast('Đang tạo máy Android 12 mới (ROOT + Google One)...');
   await api('/api/create_a12', {});
-  setTimeout(refreshDevices, 12000);
+  setTimeout(refreshDevices, 10000);
 }
 
 async function rotateAndroid12() {
@@ -1383,21 +1599,21 @@ async function rotateAndroid12() {
   if (!confirm('Xóa máy cũ (' + serials.join(', ') + ') và tạo máy Android 12 mới sạch?')) return;
   showToast('Đang xóa máy cũ & tạo máy Android 12 mới...');
   await api('/api/rotate_a12', {serials});
-  setTimeout(refreshDevices, 15000);
+  setTimeout(refreshDevices, 12000);
 }
 
 async function deleteSelected() {
   const serials = getSelectedSerials();
   if (!serials.length) { showToast('Hãy tích chọn máy cần xóa.'); return; }
-  if (!confirm('Xóa vĩnh viễn tab giả lập: ' + serials.join(', ') + '?')) return;
-  showToast('Đang xóa tab giả lập...');
+  if (!confirm('Xóa vĩnh viễn các máy: ' + serials.join(', ') + '?')) return;
+  showToast('Đang xóa máy giả lập...');
   await api('/api/delete_mumu', {serials});
   setTimeout(refreshDevices, 3000);
 }
 
 async function doAction(path, extra, toastMsg) {
   const serials = getSelectedSerials();
-  if (!serials.length) { showToast('Hãy tích chọn ít nhất 1 giả lập.'); return; }
+  if (!serials.length) { showToast('Hãy tích chọn ít nhất 1 máy giả lập ở danh sách.'); return; }
   const creds = document.getElementById('creds').value;
   if (toastMsg) showToast(toastMsg);
   await api(path, Object.assign({serials, creds}, extra || {}));
@@ -1434,50 +1650,77 @@ function removeFinishedEmailFromCreds(email) {
   if (kept.length !== lines.filter(x => x.trim()).length) {
     ta.value = kept.join('\\n');
     updateCredCount();
-    showToast('Đã xong & xóa dòng: ' + target);
+    showToast('Hoàn tất & tự xóa dòng: ' + target);
   }
 }
 
 async function runEmulatorAutoFlow(single, runTrials) {
   const creds = document.getElementById('creds').value.trim();
   if (!creds) {
-    showToast('Hãy dán ít nhất 1 dòng email|matkhau|2fa.');
+    showToast('Hãy dán ít nhất 1 dòng email|matkhau|2fa vào ô trước.');
+    document.getElementById('creds').focus();
     return;
   }
   const serials = getSelectedSerials();
-  const workers = single ? 1 : (parseInt(document.getElementById('autoWorkers').value, 10) || 2);
+  const workers = single ? 1 : (parseInt(document.getElementById('autoWorkers').value, 10) || 1);
+  const modeName = runTrials ? 'Chạy Tự Động' : 'Chỉ Đăng nhập';
   showToast(single
-    ? 'Đang chạy Quy trình 1: Đăng nhập Gmail đầu...'
-    : ('Đang chạy Quy trình 1 (' + workers + ' luồng)...'));
+    ? ('Đang ' + modeName + ' cho dòng đầu...')
+    : ('Đang ' + modeName + ' (' + workers + ' luồng song song)...'));
   await api('/api/auto_emulator_flow', {creds, serials, single: !!single, workers, run_trials: !!runTrials});
-  setTimeout(refreshDevices, 5000);
+  setTimeout(refreshDevices, 4000);
 }
 
 async function stopAutoFlow() {
   await api('/api/stop_auto_flow', {});
-  showToast('Đã gửi lệnh dừng hàng đợi sau máy hiện tại.');
+  showToast('Đã dừng toàn bộ quy trình đang chạy.');
 }
 
 async function clearLogs() {
   await api('/api/clear_logs', {});
   rawLogs = [];
-  document.getElementById('logs').innerHTML = '';
+  renderLogs([]);
 }
 
 function copyLogs() {
-  navigator.clipboard?.writeText(rawLogs.join('\\n')).then(() => showToast('Đã copy toàn bộ log'));
+  navigator.clipboard?.writeText(rawLogs.join('\\n')).then(() => showToast('Đã copy toàn bộ nhật ký'));
 }
 
 function escHtml(s) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function setLogFilter(tag) {
+  currentLogFilter = tag;
+  renderFilterTabs(rawLogs);
+  renderLogs(rawLogs);
+}
+
+function renderFilterTabs(lines) {
+  const tags = new Set();
+  lines.forEach(ln => {
+    const m = ln.match(/^\[\d\d:\d\d:\d\d\]\s+\[([^\]]+)\]/);
+    if (m && m[1]) tags.add(m[1]);
+  });
+  const bar = document.getElementById('logFilters');
+  const list = [''].concat(Array.from(tags));
+  bar.innerHTML = list.map(t => {
+    const label = !t ? 'Tất cả' : (t.startsWith('127.0.0.1:') ? ('Cổng ' + t.split(':')[1]) : t);
+    const active = t === currentLogFilter ? ' active' : '';
+    return `<button class="ftab${active}" onclick="setLogFilter('${escHtml(t)}')">${escHtml(label)}</button>`;
+  }).join('');
 }
 
 function renderLogs(lines) {
   const el = document.getElementById('logs');
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 28;
-  el.innerHTML = lines.map(ln => {
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 32;
+  const filtered = currentLogFilter
+    ? lines.filter(ln => ln.includes('[' + currentLogFilter + ']'))
+    : lines;
+  el.innerHTML = filtered.map(ln => {
     let cls = 'log-line';
-    if (ln.includes('[OK]') || ln.includes('✅')) cls += ' log-ok';
+    if (ln.includes('收银台已拉起')) cls += ' log-banner';
+    else if (ln.includes('[OK]') || ln.includes('✅')) cls += ' log-ok';
     else if (ln.includes('[X]') || ln.includes('❌') || ln.includes('ERROR')) cls += ' log-err';
     else if (ln.includes('[!]') || ln.includes('⚠')) cls += ' log-warn';
     else if (ln.includes('[*]')) cls += ' log-info';
@@ -1495,12 +1738,14 @@ async function pollLogs() {
     const lines = d.logs || [];
     if (lines.length !== rawLogs.length || lines[lines.length-1] !== rawLogs[rawLogs.length-1]) {
       rawLogs = lines;
+      renderFilterTabs(lines);
       renderLogs(lines);
     }
     (d.finished_emails || []).forEach(ev => {
       if (ev.id > lastFinishedId) {
         lastFinishedId = ev.id;
         removeFinishedEmailFromCreds(ev.email);
+        refreshDevices();
       }
     });
   } catch(e) {}
@@ -1508,6 +1753,7 @@ async function pollLogs() {
 
 refreshDevices();
 setInterval(pollLogs, 1000);
+setInterval(refreshDevices, 6000);
 </script>
 </body>
 </html>
@@ -1533,21 +1779,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_json(self, obj, code=200):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            pass
 
     def do_GET(self):
         p = urlparse(self.path).path
         if p == "/":
             data = HTML_PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
         elif p == "/api/logs":
             with LOGS_LOCK:
                 self._send_json({"logs": LOGS[-300:], "finished_emails": FINISHED_BROWSER_EVENTS[-50:]})
@@ -1611,8 +1863,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/stop_auto_flow":
             AUTO_FLOW_STOP.set()
-            add_log("[!] Đã nhận lệnh dừng hàng đợi (sẽ dừng sau Gmail đang chạy).", "Queue")
-            self._send_json({"ok": True})
+            killed = 0
+            with RUNNING_PROCS_LOCK:
+                for proc in list(RUNNING_PROCS):
+                    try:
+                        proc.terminate()
+                        killed += 1
+                    except Exception:
+                        pass
+            add_log(f"[!] Đã nhận lệnh dừng toàn bộ quy trình (dừng hàng đợi & {killed} tiến trình Trial đang chạy).", "Queue")
+            self._send_json({"ok": True, "killed": killed})
             return
 
         def run_parallel(fn_per_device):
