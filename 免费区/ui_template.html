@@ -1,0 +1,918 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Google AI Pro Trial Manager • Dual Workstation</title>
+<style>
+  :root {
+    --bg: #060913;
+    --card: #0c1322;
+    --card-2: #131d33;
+    --card-3: #192540;
+    --border: rgba(148,163,184,0.14);
+    --border-hi: rgba(96,165,250,0.42);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --blue: #2563eb;
+    --blue-hi: #3b82f6;
+    --purple: #7c3aed;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.22); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.4); }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 340px at 14% -8%, rgba(37,99,235,0.16), transparent 62%),
+      radial-gradient(900px 340px at 86% -8%, rgba(124,58,237,0.16), transparent 62%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    padding: 10px 14px 20px;
+  }
+  .shell { max-width: 1620px; margin: 0 auto; display: grid; gap: 10px; }
+  .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+  /* Topbar */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    background: rgba(12,19,34,0.92); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 12px; padding: 9px 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px;
+    background: linear-gradient(135deg, #2563eb, #7c3aed);
+    display: grid; place-items: center; font-weight: 800; font-size: 14px; color: #fff;
+    box-shadow: 0 4px 14px rgba(59,130,246,0.35);
+  }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand p { margin: 1px 0 0; font-size: 11.5px; color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: #070b15; border: 1px solid var(--border);
+    padding: 4px 10px; border-radius: 999px; font-size: 11.8px; color: var(--muted);
+  }
+  .pill b { color: #fff; font-family: var(--mono); }
+  .dot-on { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+
+  /* Auto Queue Strip */
+  .queue-bar {
+    display: grid; grid-template-columns: minmax(280px, 1fr) auto; gap: 10px; align-items: center;
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 9px 12px;
+  }
+  @media (max-width: 1020px) { .queue-bar { grid-template-columns: 1fr; } }
+  .cred-wrap { position: relative; display: flex; align-items: center; }
+  textarea {
+    width: 100%; height: 48px; min-height: 44px;
+    background: #050811; color: #f8fafc; border: 1px solid var(--border); border-radius: 9px;
+    padding: 7px 34px 7px 11px; font-size: 12.2px; font-family: var(--mono); line-height: 1.45;
+    resize: vertical; outline: none; transition: border-color .15s;
+  }
+  textarea:focus { border-color: var(--blue-hi); }
+  .clr-cred {
+    position: absolute; right: 7px; top: 7px; padding: 2px 6px; font-size: 11px;
+    background: rgba(148,163,184,0.12); color: var(--muted); border-radius: 5px; border: none;
+  }
+  .clr-cred:hover { color: #fff; background: rgba(239,68,68,0.25); }
+
+  /* Dual Workstation Grid */
+  .dual-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+  @media (max-width: 940px) { .dual-grid { grid-template-columns: 1fr; } }
+
+  .ws-card {
+    position: relative; overflow: hidden;
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 13px 14px; display: grid; gap: 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.4);
+  }
+  .ws-card::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2.5px;
+    background: linear-gradient(90deg, #3b82f6, rgba(59,130,246,0.08));
+  }
+  .ws-card.slot2::before {
+    background: linear-gradient(90deg, #8b5cf6, rgba(139,92,246,0.08));
+  }
+
+  .ws-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .m-badge {
+    padding: 5px 10px; border-radius: 7px; font-weight: 800; font-size: 12px; letter-spacing: 0.04em; color: #fff;
+  }
+  .m-badge.m1 { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
+  .m-badge.m2 { background: linear-gradient(135deg, #7c3aed, #6d28d9); }
+
+  .dev-ctrl-group {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: #060a14; border: 1px solid var(--border); border-radius: 9px; padding: 3px;
+  }
+  .dev-select {
+    background: transparent; color: #f8fafc; border: none;
+    padding: 4px 8px; font-size: 12.2px; font-family: var(--mono); min-width: 215px; outline: none; cursor: pointer;
+  }
+  .dev-select option { background: #0c1322; color: #f8fafc; }
+
+  .root-tag {
+    padding: 4px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; font-family: var(--mono);
+    background: rgba(16,185,129,0.14); color: #34d399; border: 1px solid rgba(16,185,129,0.32);
+  }
+  .root-tag.off { background: rgba(100,116,139,0.14); color: #94a3b8; border-color: rgba(100,116,139,0.25); }
+
+  .ws-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    background: rgba(6,10,20,0.6); border: 1px solid rgba(148,163,184,0.09);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px;
+  }
+  .gmail-val { font-weight: 700; color: #fbbf24; font-family: var(--mono); }
+  .gmail-val.ok { color: #38bdf8; }
+  .port-meta { font-family: var(--mono); font-size: 11.3px; color: var(--muted); }
+
+  /* Inner 2-column: Controls left + LIVE Screen right */
+  .ws-body { display: grid; grid-template-columns: minmax(0, 1fr) 252px; gap: 10px; align-items: stretch; }
+  @media (max-width: 1220px) and (min-width: 941px) { .ws-body { grid-template-columns: minmax(0, 1fr) 210px; } }
+  @media (max-width: 640px) { .ws-body { grid-template-columns: 1fr; } }
+  .ctrl-col { display: flex; flex-direction: column; justify-content: space-between; gap: 9px; }
+
+  .proxy-row { display: flex; gap: 5px; }
+  .proxy-row input {
+    flex: 1; min-width: 0; background: #050811; color: #f8fafc; border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 9px; font-size: 11.8px; font-family: var(--mono); outline: none;
+  }
+  .proxy-row input:focus { border-color: var(--blue-hi); }
+
+  /* Toggle switches */
+  .toggles-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .sw-group { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .sw-label { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: #cbd5e1; cursor: pointer; user-select: none; }
+  .sw-label input { display: none; }
+  .sw-track {
+    width: 34px; height: 18px; border-radius: 999px; background: #293548; position: relative; transition: background .18s;
+  }
+  .sw-track::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+    border-radius: 50%; background: #fff; transition: transform .18s;
+  }
+  .sw-label input:checked + .sw-track { background: var(--blue-hi); }
+  .sw-label input:checked + .sw-track::after { transform: translateX(16px); }
+
+  /* Buttons */
+  button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    border: 1px solid transparent; border-radius: 8px; padding: 7px 11px;
+    font-size: 12.2px; font-weight: 600; color: #fff; background: var(--blue);
+    cursor: pointer; transition: filter .14s, transform .08s, border-color .14s, background .14s;
+    white-space: nowrap;
+  }
+  button:hover { filter: brightness(1.1); }
+  button:active { transform: translateY(1px); }
+  button.xs { padding: 4px 8px; font-size: 11px; border-radius: 6px; font-weight: 600; }
+  button.sm { padding: 5px 9px; font-size: 11.5px; border-radius: 7px; }
+  button.start-hero {
+    width: 100%; padding: 11px 14px; font-size: 13px; font-weight: 800; letter-spacing: 0.02em;
+    background: linear-gradient(180deg, #3b82f6, #2563eb);
+    box-shadow: 0 4px 16px rgba(37,99,235,0.32); border-color: rgba(96,165,250,0.3);
+  }
+  .slot2 button.start-hero {
+    background: linear-gradient(180deg, #8b5cf6, #6d28d9);
+    box-shadow: 0 4px 16px rgba(124,58,237,0.32); border-color: rgba(167,139,250,0.3);
+  }
+  button.green { background: linear-gradient(180deg, #10b981, #059669); }
+  button.purple { background: linear-gradient(180deg, #8b5cf6, #7c3aed); }
+  button.red { background: linear-gradient(180deg, #ef4444, #dc2626); }
+  button.ghost { background: var(--card-2); color: #cbd5e1; border-color: var(--border); }
+  button.ghost:hover { border-color: rgba(148,163,184,0.35); color: #fff; }
+  button.tint-green { background: rgba(16,185,129,0.12); color: #34d399; border-color: rgba(16,185,129,0.28); }
+  button.tint-blue { background: rgba(59,130,246,0.13); color: #93c5fd; border-color: rgba(59,130,246,0.28); }
+  button.tint-amber { background: rgba(245,158,11,0.13); color: #fbbf24; border-color: rgba(245,158,11,0.28); }
+  button.tint-red { background: rgba(239,68,68,0.13); color: #fca5a5; border-color: rgba(239,68,68,0.28); }
+
+  .btn-grid6 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .btn-grid6 button { width: 100%; padding: 8px 6px; font-size: 11.8px; }
+
+  /* LIVE Screen Panel */
+  .live-panel {
+    background: #050811; border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px; display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+  }
+  .live-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .live-btn {
+    padding: 3px 8px; font-size: 10.8px; font-weight: 700; border-radius: 6px;
+    background: rgba(100,116,139,0.18); color: #94a3b8; border: 1px solid var(--border);
+  }
+  .live-btn.on { background: rgba(16,185,129,0.18); color: #34d399; border-color: rgba(16,185,129,0.42); }
+  .screen-wrap {
+    position: relative; flex: 1; min-height: 154px; max-height: 205px;
+    background: #02040a; border: 1px solid rgba(148,163,184,0.08); border-radius: 7px;
+    overflow: hidden; display: grid; place-items: center; cursor: crosshair; user-select: none;
+  }
+  .screen-wrap img { width: 100%; height: 100%; max-height: 200px; object-fit: contain; display: none; }
+  .screen-placeholder { font-size: 11px; color: #475569; text-align: center; padding: 10px; line-height: 1.4; }
+  .tap-dot {
+    position: absolute; width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid #38bdf8; background: rgba(56,189,248,0.35);
+    transform: translate(-50%, -50%); pointer-events: none; animation: pop .35s ease-out forwards;
+  }
+  @keyframes pop { from { opacity: 1; transform: translate(-50%,-50%) scale(0.5); } to { opacity: 0; transform: translate(-50%,-50%) scale(1.9); } }
+  .live-nav { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+  .live-nav button { padding: 5px 4px; font-size: 11px; background: #0f172a; border-color: var(--border); color: #cbd5e1; }
+
+  /* Status & Per-Machine Terminal */
+  .status-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(6,10,20,0.65); border: 1px solid rgba(148,163,184,0.1);
+    border-radius: 8px; padding: 5px 9px;
+  }
+  .status-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .st-dot { width: 7px; height: 7px; border-radius: 50%; background: #60a5fa; flex-shrink: 0; }
+  .st-dot.ok { background: #10b981; box-shadow: 0 0 8px #10b981; }
+  .st-dot.warn { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; animation: pulse 1.4s infinite; }
+  .st-dot.err { background: #ef4444; }
+  .st-dot.off { background: #475569; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .status-txt { font-size: 12px; font-weight: 700; color: #93c5fd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status-txt.ok { color: #34d399; }
+  .status-txt.warn { color: #fbbf24; }
+  .status-txt.err { color: #f87171; }
+  .status-txt.off { color: #64748b; }
+
+  .terminal {
+    height: 225px; background: #04070e; border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 11px; overflow: auto; font-family: var(--mono); font-size: 11.6px; line-height: 1.5;
+  }
+  .log-line { white-space: pre-wrap; word-break: break-word; color: #cbd5e1; padding: 0.5px 0; }
+  .log-ok { color: #34d399; }
+  .log-err { color: #f87171; }
+  .log-warn { color: #fbbf24; }
+  .log-info { color: #60a5fa; }
+  .log-ts { color: #475569; margin-right: 5px; }
+
+  .totp-box {
+    display: inline-flex; align-items: center; gap: 6px; background: #050811;
+    border: 1px solid rgba(16,185,129,0.35); border-radius: 8px; padding: 5px 10px; cursor: pointer;
+  }
+  .totp-code { font-family: var(--mono); font-weight: 800; font-size: 13.5px; letter-spacing: 1.5px; color: #34d399; }
+
+  /* Interactive Zoom Screen Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 90; background: rgba(2,6,14,0.82); backdrop-filter: blur(6px);
+    display: none; place-items: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: grid; }
+  .modal-card {
+    width: min(960px, 96vw); background: var(--card); border: 1px solid var(--border-hi);
+    border-radius: 14px; padding: 12px 14px; display: grid; gap: 10px; box-shadow: 0 20px 60px rgba(0,0,0,0.7);
+  }
+  .modal-screen {
+    position: relative; background: #02040a; border: 1px solid var(--border); border-radius: 9px;
+    min-height: 360px; max-height: 72vh; overflow: hidden; display: grid; place-items: center;
+    cursor: crosshair; user-select: none;
+  }
+  .modal-screen img { max-width: 100%; max-height: 70vh; object-fit: contain; }
+  .modal-type-bar { display: flex; gap: 6px; }
+  .modal-type-bar input {
+    flex: 1; background: #050811; color: #fff; border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 12.5px; font-family: var(--mono); outline: none;
+  }
+  .modal-type-bar input:focus { border-color: var(--blue-hi); }
+
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; z-index: 120;
+    background: #1e293b; color: #fff; border: 1px solid rgba(59,130,246,0.55);
+    padding: 8px 14px; border-radius: 9px; font-size: 12.2px; font-weight: 600;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+    opacity: 0; transform: translateY(8px); pointer-events: none; transition: all .18s;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- TOPBAR -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">G1</div>
+      <div>
+        <h1>Google AI Pro Trial Manager</h1>
+        <p>Dual-Workstation • Cố định tối đa 2 MuMu • Chặn ngầm Update CH Play • Điều khiển LIVE</p>
+      </div>
+    </div>
+    <div class="row">
+      <span class="pill"><span class="dot-on"></span> Đang bật: <b id="statOnline">0</b>/2</span>
+      <span class="pill">Hàng chờ: <b id="statCreds">0</b></span>
+      <button class="sm purple" onclick="createAndroid12()">＋ Tạo máy A12</button>
+      <button class="sm ghost" onclick="pinDesktop()">Ghim Desktop</button>
+      <button class="sm ghost" onclick="refreshDevices()">↻ Làm mới</button>
+    </div>
+  </header>
+
+  <!-- AUTO LOGIN & 2FA STRIP -->
+  <section class="queue-bar">
+    <div class="cred-wrap">
+      <textarea id="creds" oninput="updateCredCount()" placeholder="Dán 1 hoặc nhiều dòng email|matkhau|2fa (tự chia vào Máy #1 & Máy #2, xong tự xóa dòng):&#10;vd: abc@gmail.com|MatKhau123|xxxx xxxx xxxx"></textarea>
+      <button class="clr-cred" onclick="clearCreds()" title="Xóa trắng ô nhập">✕</button>
+    </div>
+    <div class="row">
+      <button class="green" onclick="runAutoQueue(true)">▶ Tự động 2 Máy (Login + Mở Pop)</button>
+      <button class="purple" onclick="runAutoQueue(false)">Chỉ Login</button>
+      <div class="totp-box" onclick="getTotp()" title="Bấm lấy & copy mã 2FA của dòng đầu">
+        <span class="totp-code" id="totp">------</span>
+        <span id="totpRem" style="font-size:11px;color:var(--muted);font-family:var(--mono);">2FA</span>
+      </div>
+      <button class="red sm" onclick="stopAutoFlow()">Dừng</button>
+    </div>
+  </section>
+
+  <!-- DUAL WORKSTATION: MÁY #1 | MÁY #2 -->
+  <main class="dual-grid" id="dualGrid"></main>
+</div>
+
+<!-- ZOOM INTERACTIVE MODAL -->
+<div class="modal-backdrop" id="zoomModal" onclick="if(event.target===this)closeZoom()">
+  <div class="modal-card">
+    <div class="ws-head">
+      <div class="row">
+        <span class="m-badge m1" id="zoomBadge">MÁY #1</span>
+        <span style="font-family:var(--mono);font-size:12.5px;color:#cbd5e1;" id="zoomSerial"></span>
+        <span style="font-size:11.5px;color:var(--muted);">(Click = chạm • Kéo = vuốt)</span>
+      </div>
+      <div class="row">
+        <button class="xs ghost" onclick="sendZoomKey(4)">◀ Back</button>
+        <button class="xs ghost" onclick="sendZoomKey(3)">● Home</button>
+        <button class="xs ghost" onclick="sendZoomKey(66)">↵ Enter</button>
+        <button class="xs red" onclick="closeZoom()">✕ Đóng</button>
+      </div>
+    </div>
+    <div class="modal-screen" id="zoomWrap">
+      <img id="zoomImg" draggable="false" alt="zoom screen">
+    </div>
+    <div class="modal-type-bar">
+      <input type="text" id="zoomText" placeholder="Nhập chữ / email / SĐT / mã xác minh để gõ thẳng vào ô đang chọn trên giả lập..." onkeydown="if(event.key==='Enter')sendZoomText()">
+      <button class="sm green" onclick="sendZoomText()">Gửi chữ</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+<script>
+const SLOTS = [1, 2];
+const state = {
+  devices: [],
+  slotSerial: {1: '', 2: ''},
+  liveOn: {1: true, 2: true},
+  liveBusy: {1: false, 2: false},
+  zoomSlot: 0,
+  devLogs: {},
+  sysLogs: [],
+  lastFinId: 0
+};
+let toastTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  return r.json();
+}
+
+function escHtml(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function buildWorkstations() {
+  const grid = document.getElementById('dualGrid');
+  grid.innerHTML = SLOTS.map(slot => `
+    <section class="ws-card slot${slot}" id="ws${slot}">
+      <div class="ws-head">
+        <div class="row" style="gap:6px;">
+          <span class="m-badge m${slot}">MÁY #${slot}</span>
+          <div class="dev-ctrl-group">
+            <select class="dev-select" id="sel${slot}" onchange="onSelectSlot(${slot})">
+              <option value="">-- Chưa gắn máy --</option>
+            </select>
+            <button class="xs ghost" onclick="powerSlot(${slot}, true)" title="Khởi động máy này">Bật</button>
+            <button class="xs ghost" onclick="powerSlot(${slot}, false)" title="Tắt máy này">Tắt</button>
+            <button class="xs tint-red" onclick="deleteSlot(${slot})" title="Xóa vĩnh viễn máy ảo này">Xóa</button>
+          </div>
+        </div>
+        <span class="root-tag off" id="rootTag${slot}">• OFF</span>
+      </div>
+
+      <div class="ws-meta">
+        <div>Gmail: <span class="gmail-val" id="gmail${slot}">Chưa đăng nhập</span></div>
+        <div class="port-meta" id="meta${slot}">Frida:${27041 + slot} | Proxy:Mặc định</div>
+      </div>
+
+      <div class="ws-body">
+        <div class="ctrl-col">
+          <div class="proxy-row">
+            <input type="text" id="proxy${slot}" placeholder="Proxy ip:port (để trống = mặc định)">
+            <button class="xs ghost" onclick="setSlotProxy(${slot})">Gắn</button>
+            <button class="xs tint-red" onclick="clearSlotProxy(${slot})">Gỡ</button>
+          </div>
+
+          <div class="toggles-row">
+            <div class="sw-group">
+              <label class="sw-label">
+                <input type="checkbox" id="std6_${slot}" checked>
+                <span class="sw-track"></span>
+                <span>6 gói chuẩn</span>
+              </label>
+              <label class="sw-label">
+                <input type="checkbox" id="clrg1_${slot}">
+                <span class="sw-track"></span>
+                <span>Xóa cache G1</span>
+              </label>
+            </div>
+            <button class="xs tint-blue" onclick="loginFirstCredOnSlot(${slot})" title="Lấy dòng Gmail đầu tiên trên thanh trên đăng nhập vào máy này">Login dòng 1</button>
+          </div>
+
+          <button class="start-hero" onclick="startMachine(${slot}, false)">
+            ▶ BẮT ĐẦU MÁY #${slot} ($0.00)
+          </button>
+
+          <div class="btn-grid6">
+            <button class="tint-green" onclick="slotAction(${slot}, '/api/quick_check', 'Đang check nhanh...')">⚡ Check nhanh</button>
+            <button class="tint-blue" onclick="slotAction(${slot}, '/api/new_acc', 'Đang dọn Acc mới (5s)...')">↻ Acc mới</button>
+            <button class="ghost" onclick="slotAction(${slot}, '/api/open_play_store', 'Mở Play Store...')">▶ Play Store</button>
+            <button class="ghost" onclick="startMachine(${slot}, true)">⌕ Quét gói</button>
+            <button class="tint-amber" onclick="slotAction(${slot}, '/api/monitor_order', 'Bắt đầu theo dõi 120s...')">◉ Theo dõi</button>
+            <button class="tint-red" onclick="slotAction(${slot}, '/api/cleanup_frida', 'Đang làm mới Frida...')">✕ Dọn Frida</button>
+          </div>
+        </div>
+
+        <div class="live-panel">
+          <div class="live-top">
+            <button class="live-btn on" id="liveBtn${slot}" onclick="toggleLive(${slot})">• LIVE</button>
+            <div class="row" style="gap:3px;">
+              <button class="xs ghost" onclick="openZoom(${slot})" title="Phóng to màn hình để nhìn rõ & gõ chữ">⛶ Phóng to</button>
+              <button class="xs ghost" onclick="refreshFrame(${slot}, true)" title="Chụp làm mới">↻</button>
+            </div>
+          </div>
+          <div class="screen-wrap" id="wrap${slot}">
+            <div class="screen-placeholder" id="ph${slot}">Máy đang tắt hoặc chưa có hình</div>
+            <img id="img${slot}" draggable="false" alt="screen">
+          </div>
+          <div class="live-nav">
+            <button onclick="sendKey(${slot}, 4)" title="Quay lại (Back)">◀ Back</button>
+            <button onclick="sendKey(${slot}, 3)" title="Màn hình chính (Home)">● Home</button>
+            <button onclick="promptTypeText(${slot})" title="Gõ/Dán chữ vào ô đang mở">⌨ Gõ</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-bar">
+        <div class="status-left">
+          <span class="st-dot off" id="stDot${slot}"></span>
+          <span class="status-txt off" id="status${slot}">Sẵn sàng</span>
+        </div>
+        <div class="row" style="gap:4px;">
+          <button class="xs ghost" onclick="copySlotLogs(${slot})">Copy</button>
+          <button class="xs ghost" onclick="clearSlotLogs(${slot})">Xóa log</button>
+        </div>
+      </div>
+      <div class="terminal" id="term${slot}"></div>
+    </section>
+  `).join('');
+
+  SLOTS.forEach(s => bindTouchSurface(document.getElementById('wrap' + s), document.getElementById('img' + s), () => state.slotSerial[s], () => refreshFrame(s, true)));
+  bindTouchSurface(document.getElementById('zoomWrap'), document.getElementById('zoomImg'), () => state.slotSerial[state.zoomSlot], () => refreshFrame(state.zoomSlot, true));
+}
+function applyStatusTheme(slot, text, isStarted) {
+  const dot = document.getElementById('stDot' + slot);
+  const st = document.getElementById('status' + slot);
+  st.textContent = text;
+  let cls = '';
+  const low = (text || '').toLowerCase();
+  if (!isStarted) cls = 'off';
+  else if (low.includes('thành công') || low.includes('✅')) cls = 'ok';
+  else if (low.includes('lỗi') || low.includes('chưa kết nối')) cls = 'err';
+  else if (low.includes('đang') || low.includes('theo dõi')) cls = 'warn';
+  dot.className = 'st-dot' + (cls ? ' ' + cls : '');
+  st.className = 'status-txt' + (cls ? ' ' + cls : '');
+}
+
+function getSlotDevice(slot) {
+  const ser = state.slotSerial[slot];
+  return state.devices.find(d => d.serial === ser) || null;
+}
+
+function updateSlotUI(slot) {
+  const dev = getSlotDevice(slot);
+  const rootEl = document.getElementById('rootTag' + slot);
+  const gmEl = document.getElementById('gmail' + slot);
+  const metaEl = document.getElementById('meta' + slot);
+
+  if (!dev) {
+    rootEl.textContent = '• TRỐNG';
+    rootEl.className = 'root-tag off';
+    gmEl.textContent = 'Chưa gắn máy';
+    gmEl.className = 'gmail-val';
+    metaEl.textContent = `Frida:${27041 + slot} | Proxy:Mặc định`;
+    applyStatusTheme(slot, 'Chưa gắn máy giả lập', false);
+    return;
+  }
+
+  if (dev.started) {
+    rootEl.textContent = '• ROOT';
+    rootEl.className = 'root-tag';
+  } else {
+    rootEl.textContent = '• ĐANG TẮT';
+    rootEl.className = 'root-tag off';
+    document.getElementById('img' + slot).style.display = 'none';
+    document.getElementById('ph' + slot).style.display = 'block';
+  }
+
+  const accs = dev.accounts || [];
+  if (accs.length > 0) {
+    gmEl.textContent = accs.join(', ');
+    gmEl.className = 'gmail-val ok';
+  } else {
+    gmEl.textContent = dev.pending_email ? `Đang xử lý: ${dev.pending_email}` : 'Chưa đăng nhập';
+    gmEl.className = 'gmail-val';
+  }
+
+  const fport = dev.frida_port || (27041 + slot);
+  const pxy = dev.proxy || 'Mặc định';
+  metaEl.textContent = `Frida:${fport} | Proxy:${pxy}`;
+  const stText = dev.status_text || (dev.started ? (dev.busy_action ? `Đang chạy: ${dev.busy_action}` : 'Sẵn sàng') : 'Máy đang tắt');
+  applyStatusTheme(slot, stText, !!dev.started);
+}
+
+async function refreshDevices() {
+  try {
+    const d = await api('/api/devices', {});
+    const items = d.items || [];
+    state.devices = items;
+    document.getElementById('statOnline').textContent = items.filter(x => x.started).length;
+
+    const validSerials = items.map(x => x.serial);
+    if (!validSerials.includes(state.slotSerial[1])) state.slotSerial[1] = items[0]?.serial || '';
+    if (!validSerials.includes(state.slotSerial[2]) || (state.slotSerial[2] === state.slotSerial[1] && items.length > 1)) {
+      const second = items.find(x => x.serial !== state.slotSerial[1]);
+      state.slotSerial[2] = second ? second.serial : '';
+    }
+
+    SLOTS.forEach(slot => {
+      const sel = document.getElementById('sel' + slot);
+      sel.innerHTML = '<option value="">-- Chưa gắn máy --</option>' + items.map(it => {
+        const tag = it.started ? '🟢' : '⚫';
+        const nm = it.name || ('Tab ' + it.index);
+        return `<option value="${escHtml(it.serial)}">${tag} ${escHtml(it.serial)} (${escHtml(nm)})</option>`;
+      }).join('');
+      sel.value = state.slotSerial[slot] || '';
+      updateSlotUI(slot);
+      renderSlotLogs(slot);
+    });
+  } catch (e) {}
+}
+
+function onSelectSlot(slot) {
+  state.slotSerial[slot] = document.getElementById('sel' + slot).value;
+  updateSlotUI(slot);
+  renderSlotLogs(slot);
+  refreshFrame(slot, true);
+}
+
+async function powerSlot(slot, turnOn) {
+  const dev = getSlotDevice(slot);
+  if (!dev) { showToast('Chưa có máy ở Máy #' + slot); return; }
+  showToast((turnOn ? 'Đang bật ' : 'Đang tắt ') + dev.serial + '...');
+  await api(turnOn ? '/api/launch_mumu' : '/api/shutdown_mumu', {
+    serials: [dev.serial],
+    indices: dev.index !== '' ? [dev.index] : []
+  });
+  setTimeout(() => { refreshDevices().then(() => refreshFrame(slot, false)); }, turnOn ? 6500 : 2500);
+}
+
+async function deleteSlot(slot) {
+  const dev = getSlotDevice(slot);
+  if (!dev) { showToast('Chưa chọn máy cần xóa.'); return; }
+  if (!confirm(`Xóa vĩnh viễn máy ảo ${dev.serial} (${dev.name || 'Tab ' + dev.index})?`)) return;
+  showToast('Đang xóa ' + dev.serial + '...');
+  await api('/api/delete_mumu', {serials: [dev.serial], indices: dev.index !== '' ? [dev.index] : []});
+  setTimeout(refreshDevices, 3500);
+}
+
+async function loginFirstCredOnSlot(slot) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Máy #' + slot + ' chưa chọn cổng giả lập!'); return; }
+  const creds = document.getElementById('creds').value.trim();
+  if (!creds) { showToast('Hãy dán ít nhất 1 dòng email|matkhau|2fa vào ô phía trên!'); return; }
+  showToast(`Đang đăng nhập dòng đầu vào Máy #${slot}...`);
+  await api('/api/login', {serials: [ser], creds});
+}
+
+async function startMachine(slot, scanOnly) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Máy #' + slot + ' chưa chọn cổng giả lập!'); return; }
+  const standard_6 = document.getElementById('std6_' + slot).checked;
+  const clear_g1 = document.getElementById('clrg1_' + slot).checked;
+  showToast(scanOnly ? `Đang quét gói Máy #${slot}...` : `Đang mở đơn $0.00 Máy #${slot}...`);
+  await api('/api/run_trials', {serials: [ser], scan: !!scanOnly, standard_6, clear_g1});
+}
+
+async function slotAction(slot, path, msg) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Máy #' + slot + ' chưa chọn cổng giả lập!'); return; }
+  if (msg) showToast(msg);
+  await api(path, {serials: [ser]});
+  setTimeout(refreshDevices, 2500);
+}
+
+async function setSlotProxy(slot) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Chưa chọn máy!'); return; }
+  const pxy = document.getElementById('proxy' + slot).value.trim();
+  if (!pxy) { showToast('Hãy nhập Proxy ip:port'); return; }
+  await api('/api/set_proxy', {serials: [ser], proxy: pxy});
+  showToast('Đã gắn Proxy cho Máy #' + slot);
+  setTimeout(refreshDevices, 1200);
+}
+
+async function clearSlotProxy(slot) {
+  const ser = state.slotSerial[slot];
+  if (!ser) return;
+  document.getElementById('proxy' + slot).value = '';
+  await api('/api/clear_proxy', {serials: [ser]});
+  showToast('Đã gỡ Proxy Máy #' + slot);
+  setTimeout(refreshDevices, 1200);
+}
+
+/* LIVE SCREEN, TOUCH & ZOOM MODAL */
+function toggleLive(slot) {
+  state.liveOn[slot] = !state.liveOn[slot];
+  document.getElementById('liveBtn' + slot).classList.toggle('on', state.liveOn[slot]);
+  if (state.liveOn[slot]) refreshFrame(slot, false);
+}
+
+function refreshFrame(slot, forceOnce) {
+  if (!slot) return;
+  const dev = getSlotDevice(slot);
+  if (!dev || !dev.started) return;
+  if (!forceOnce && !state.liveOn[slot] && state.zoomSlot !== slot) return;
+  if (state.liveBusy[slot]) return;
+
+  state.liveBusy[slot] = true;
+  const img = document.getElementById('img' + slot);
+  const ph = document.getElementById('ph' + slot);
+  const nextImg = new Image();
+  nextImg.onload = () => {
+    img.src = nextImg.src;
+    img.style.display = 'block';
+    ph.style.display = 'none';
+    if (state.zoomSlot === slot) {
+      document.getElementById('zoomImg').src = nextImg.src;
+    }
+    state.liveBusy[slot] = false;
+    if ((state.liveOn[slot] || state.zoomSlot === slot) && !forceOnce) {
+      setTimeout(() => refreshFrame(slot, false), 600);
+    }
+  };
+  nextImg.onerror = () => {
+    state.liveBusy[slot] = false;
+    if ((state.liveOn[slot] || state.zoomSlot === slot) && !forceOnce) {
+      setTimeout(() => refreshFrame(slot, false), 2000);
+    }
+  };
+  nextImg.src = `/api/screencap?serial=${encodeURIComponent(dev.serial)}&t=${Date.now()}`;
+}
+
+function bindTouchSurface(wrap, img, getSerialFn, afterInputFn) {
+  let downPt = null;
+  function toCoords(clientX, clientY) {
+    if (!img.naturalWidth || img.style.display === 'none') return null;
+    const r = img.getBoundingClientRect();
+    if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) return null;
+    const x = Math.round(((clientX - r.left) / r.width) * img.naturalWidth);
+    const y = Math.round(((clientY - r.top) / r.height) * img.naturalHeight);
+    const wr = wrap.getBoundingClientRect();
+    return {x, y, relX: clientX - wr.left, relY: clientY - wr.top};
+  }
+  wrap.addEventListener('pointerdown', e => { downPt = toCoords(e.clientX, e.clientY); });
+  wrap.addEventListener('pointerup', e => {
+    if (!downPt) return;
+    const upPt = toCoords(e.clientX, e.clientY) || downPt;
+    const ser = getSerialFn();
+    const start = downPt;
+    downPt = null;
+    if (!ser) return;
+    if (Math.hypot(upPt.x - start.x, upPt.y - start.y) < 18) {
+      const dot = document.createElement('div');
+      dot.className = 'tap-dot';
+      dot.style.left = start.relX + 'px';
+      dot.style.top = start.relY + 'px';
+      wrap.appendChild(dot);
+      setTimeout(() => dot.remove(), 380);
+      api('/api/input_event', {serial: ser, kind: 'tap', x1: start.x, y1: start.y});
+    } else {
+      api('/api/input_event', {serial: ser, kind: 'swipe', x1: start.x, y1: start.y, x2: upPt.x, y2: upPt.y});
+    }
+    setTimeout(afterInputFn, 420);
+  });
+}
+
+function sendKey(slot, code) {
+  const ser = state.slotSerial[slot];
+  if (!ser) return;
+  api('/api/input_event', {serial: ser, kind: 'key', code});
+  setTimeout(() => refreshFrame(slot, true), 420);
+}
+
+function promptTypeText(slot) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Chưa gắn máy!'); return; }
+  const txt = prompt('Nhập nội dung cần gõ thẳng vào ô đang mở trên Máy #' + slot + ':');
+  if (!txt) return;
+  api('/api/input_event', {serial: ser, kind: 'text', text: txt});
+  showToast('Đã gửi chữ xuống Máy #' + slot);
+  setTimeout(() => refreshFrame(slot, true), 500);
+}
+
+function openZoom(slot) {
+  const dev = getSlotDevice(slot);
+  if (!dev || !dev.started) { showToast('Máy #' + slot + ' chưa bật!'); return; }
+  state.zoomSlot = slot;
+  const badge = document.getElementById('zoomBadge');
+  badge.textContent = 'MÁY #' + slot;
+  badge.className = 'm-badge m' + slot;
+  document.getElementById('zoomSerial').textContent = dev.serial;
+  const src = document.getElementById('img' + slot).src;
+  if (src) document.getElementById('zoomImg').src = src;
+  document.getElementById('zoomModal').classList.add('open');
+  refreshFrame(slot, false);
+}
+
+function closeZoom() {
+  state.zoomSlot = 0;
+  document.getElementById('zoomModal').classList.remove('open');
+}
+
+function sendZoomKey(code) {
+  if (!state.zoomSlot) return;
+  sendKey(state.zoomSlot, code);
+}
+
+function sendZoomText() {
+  if (!state.zoomSlot) return;
+  const ser = state.slotSerial[state.zoomSlot];
+  const inp = document.getElementById('zoomText');
+  const txt = inp.value;
+  if (!ser || !txt) return;
+  inp.value = '';
+  api('/api/input_event', {serial: ser, kind: 'text', text: txt});
+  showToast('Đã gõ chữ vào Máy #' + state.zoomSlot);
+  setTimeout(() => refreshFrame(state.zoomSlot, true), 500);
+}
+
+/* QUEUE & LOGS */
+function clearCreds() {
+  document.getElementById('creds').value = '';
+  updateCredCount();
+}
+
+function updateCredCount() {
+  const raw = document.getElementById('creds').value || '';
+  document.getElementById('statCreds').textContent = raw.split(/\r?\n/).filter(x => x.trim()).length;
+}
+
+function removeFinishedEmailFromCreds(email) {
+  const target = (email || '').trim().toLowerCase();
+  if (!target) return;
+  const ta = document.getElementById('creds');
+  const lines = ta.value.split(/\r?\n/);
+  const kept = lines.filter(ln => {
+    const t = ln.trim();
+    if (!t) return false;
+    let em = t.split('|')[0].trim().toLowerCase();
+    if (em && !em.includes('@')) em += '@gmail.com';
+    return em !== target;
+  });
+  if (kept.length !== lines.filter(x => x.trim()).length) {
+    ta.value = kept.join('\n');
+    updateCredCount();
+    showToast('Đã xong & xóa dòng: ' + target);
+  }
+}
+
+async function createAndroid12() {
+  showToast('Đang tạo máy Android 12 mới (giữ tối đa 2 MuMu)...');
+  await api('/api/create_a12', {});
+  setTimeout(refreshDevices, 10000);
+}
+
+async function pinDesktop() {
+  const d = await api('/api/create_shortcut', {});
+  showToast(d.ok ? 'Đã tạo shortcut ngoài Desktop!' : (d.error || 'Lỗi tạo shortcut'));
+}
+
+async function runAutoQueue(withTrials) {
+  const creds = document.getElementById('creds').value.trim();
+  if (!creds) { showToast('Hãy dán ít nhất 1 dòng email|matkhau|2fa!'); return; }
+  showToast(withTrials ? 'Bắt đầu Tự động 2 Máy (Login → Mở Pop)...' : 'Bắt đầu Tự động Đăng nhập...');
+  await api('/api/auto_emulator_flow', {creds, single: false, workers: 2, run_trials: !!withTrials});
+  setTimeout(refreshDevices, 4000);
+}
+
+async function stopAutoFlow() {
+  await api('/api/stop_auto_flow', {});
+  showToast('Đã gửi lệnh dừng toàn bộ quy trình!');
+}
+
+async function getTotp() {
+  const creds = document.getElementById('creds').value;
+  const d = await api('/api/totp', {creds});
+  if (d.code) {
+    document.getElementById('totp').textContent = d.code;
+    document.getElementById('totpRem').textContent = d.rem + 's';
+    navigator.clipboard?.writeText(d.code).catch(() => {});
+    showToast('Đã copy mã 2FA: ' + d.code);
+  } else {
+    showToast(d.error || 'Chưa có secret 2FA ở dòng đầu');
+  }
+}
+
+function formatLogHtml(lines) {
+  return lines.map(ln => {
+    let cls = 'log-line';
+    if (ln.includes('[OK]') || ln.includes('✅')) cls += ' log-ok';
+    else if (ln.includes('[X]') || ln.includes('❌')) cls += ' log-err';
+    else if (ln.includes('[!]') || ln.includes('⚠')) cls += ' log-warn';
+    else if (ln.includes('[*]') || ln.includes('→') || ln.includes('===')) cls += ' log-info';
+    const m = ln.match(/^(\[\d\d:\d\d:\d\d\])\s*(.*)$/);
+    if (m) return `<div class="${cls}"><span class="log-ts">${escHtml(m[1])}</span>${escHtml(m[2])}</div>`;
+    return `<div class="${cls}">${escHtml(ln)}</div>`;
+  }).join('');
+}
+
+function renderSlotLogs(slot) {
+  const ser = state.slotSerial[slot];
+  const el = document.getElementById('term' + slot);
+  if (!el) return;
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 28;
+  const lines = ser ? (state.devLogs[ser] || []) : state.sysLogs.slice(-80);
+  el.innerHTML = lines.length ? formatLogHtml(lines) : '<div style="color:#475569;">Chưa có nhật ký cho máy này...</div>';
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function copySlotLogs(slot) {
+  const ser = state.slotSerial[slot];
+  const lines = ser ? (state.devLogs[ser] || []) : state.sysLogs;
+  navigator.clipboard?.writeText(lines.join('\n')).then(() => showToast(`Đã copy log Máy #${slot}`));
+}
+
+async function clearSlotLogs(slot) {
+  const ser = state.slotSerial[slot];
+  await api('/api/clear_logs', {serial: ser || ''});
+  if (ser) state.devLogs[ser] = [];
+  renderSlotLogs(slot);
+}
+
+async function pollLogs() {
+  try {
+    const r = await fetch('/api/logs');
+    const d = await r.json();
+    state.sysLogs = d.logs || [];
+    state.devLogs = d.device_logs || {};
+    const stMap = d.device_status || {};
+    SLOTS.forEach(slot => {
+      const dev = getSlotDevice(slot);
+      const ser = state.slotSerial[slot];
+      if (ser && stMap[ser]) {
+        applyStatusTheme(slot, stMap[ser], dev ? !!dev.started : true);
+      }
+      renderSlotLogs(slot);
+    });
+    (d.finished_emails || []).forEach(ev => {
+      if (ev.id > state.lastFinId) {
+        state.lastFinId = ev.id;
+        removeFinishedEmailFromCreds(ev.email);
+      }
+    });
+  } catch (e) {}
+}
+
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeZoom(); });
+buildWorkstations();
+refreshDevices().then(() => { SLOTS.forEach(s => refreshFrame(s, false)); });
+setInterval(pollLogs, 1000);
+setInterval(refreshDevices, 5000);
+</script>
+</body>
+</html>

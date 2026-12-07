@@ -11,8 +11,10 @@ import json
 import os
 import queue
 import re
+import select
 import shutil
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
@@ -23,7 +25,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -111,8 +113,14 @@ COMMON_PORTS = (
 )
 PORT = 8765
 MAX_MUMU_TABS = 2
+STANDARD_6_SKUS = (
+    "g1.2tb.ai.2months_eft,g1.2tb.ai.3months_eft,g1.play.2tb.ai,"
+    "g1.2tb.ai.4months_eft,g1.2tb.ai.6months_eft,g1.2tb.ai.12months_eft"
+)
 
 LOGS = []
+DEVICE_LOGS = {}           # serial -> list[str] (nhật ký riêng từng máy)
+DEVICE_STATUS = {}         # serial -> trạng thái ngắn hiển thị trên thanh máy
 LOGS_LOCK = threading.Lock()
 PRO_TRIAL_LOCK = threading.Lock()
 MUMU_CREATE_LOCK = threading.Lock()
@@ -123,6 +131,11 @@ MANUAL_HOLD_SERIALS = {}   # serial -> email đang dừng ở màn lỗi/xác mi
 PENDING_SERIAL_EMAIL = {}  # serial -> normalized email (giữ máy riêng cho đúng Gmail)
 ACTIVE_EMAILS = set()      # các email đang chạy trong hàng đợi
 UPDATE_BLOCKED_SERIALS = set()  # các serial đã khóa tự động update CH Play / GMS
+DEVICE_PROXY = {}          # serial -> {"raw": ..., "display": ..., "local_port": 18081}
+PROXY_RELAYS = {}          # local_port -> {"host": ..., "port": ..., "user": ..., "pw": ...}
+PROXY_SERVERS = {}         # local_port -> ThreadingTCPServer
+MONITOR_STOP = {}          # serial -> threading.Event() dừng theo dõi 120s
+SCREENCAP_LOCKS = {}       # serial -> threading.Lock()
 LAST_API_CALL = {}         # key -> timestamp (debounce chống nháy đúp chuột)
 AUTO_FLOW_STOP = threading.Event()
 RUNNING_PROCS = set()
@@ -131,19 +144,32 @@ FINISHED_BROWSER_EVENTS = []
 FINISHED_BROWSER_SEQ = 0
 
 
+def set_device_status(serial: str, status: str):
+    if not serial:
+        return
+    with LOGS_LOCK:
+        DEVICE_STATUS[serial] = status
+
+
 def add_log(msg: str, prefix: str = ""):
     ts = time.strftime("%H:%M:%S")
     tag = f"[{prefix}] " if prefix else ""
+    is_dev = bool(prefix and (prefix.startswith("127.0.0.1:") or prefix.startswith("emulator-")))
     with LOGS_LOCK:
         for line in str(msg).splitlines():
             clean_line = line.rstrip()
             if not clean_line:
                 continue
             body = f"{tag}{clean_line}"
-            # Chống lặp dòng y hệt liên tiếp
             if LOGS and LOGS[-1].split("] ", 1)[-1] == body:
                 continue
             LOGS.append(f"[{ts}] {body}")
+            if is_dev:
+                dlist = DEVICE_LOGS.setdefault(prefix, [])
+                if not dlist or dlist[-1].split("] ", 1)[-1] != clean_line:
+                    dlist.append(f"[{ts}] {clean_line}")
+                    if len(dlist) > 300:
+                        del dlist[:-300]
         if len(LOGS) > 600:
             del LOGS[:-600]
 
@@ -379,9 +405,10 @@ def list_devices_and_accounts():
     seen_serials = set()
 
     # 1) Các máy đang online qua ADB (quét đúng Gmail của từng cổng)
-    for serial in raw_devs:
+    for idx_pos, serial in enumerate(raw_devs):
         seen_serials.add(serial)
         info = mumu_map.get(serial, {})
+        p_info = DEVICE_PROXY.get(serial, {})
         items.append({
             "serial": serial,
             "port": serial.split(":")[-1] if ":" in serial else serial,
@@ -389,6 +416,9 @@ def list_devices_and_accounts():
             "pending_email": PENDING_SERIAL_EMAIL.get(serial, ""),
             "manual_hold": MANUAL_HOLD_SERIALS.get(serial, ""),
             "busy_action": DEVICE_BUSY_ACTION.get(serial, ""),
+            "status_text": DEVICE_STATUS.get(serial, ""),
+            "frida_port": _frida_port_for_serial(serial, idx_pos),
+            "proxy": p_info.get("display", ""),
             "index": info.get("index", ""),
             "name": info.get("name", ""),
             "android": info.get("android", ""),
@@ -398,10 +428,14 @@ def list_devices_and_accounts():
     # 2) Các tab MuMu đang tắt (vẫn hiển thị để mở/xóa trực quan)
     for t in tabs:
         if t["serial"] not in seen_serials:
+            ser = t["serial"]
             items.append({
-                "serial": t["serial"],
+                "serial": ser,
                 "port": t.get("port", ""),
                 "accounts": [],
+                "status_text": "Đang tắt",
+                "frida_port": _frida_port_for_serial(ser, 0),
+                "proxy": DEVICE_PROXY.get(ser, {}).get("display", ""),
                 "index": t["index"],
                 "name": t["name"],
                 "android": t["android"],
@@ -1368,19 +1402,195 @@ def run_emulator_auto_queue(target_creds, target_serials=None, workers: int = 2,
     add_log("[OK] Đã xử lý xong hàng đợi.", "Queue")
 
 
-def run_pro_trials_one(serial: str, frida_port: int, scan_only: bool, _already_locked: bool = False):
+def capture_screencap_png(serial: str) -> bytes:
+    if not serial:
+        return b""
+    with BUSY_LOCK:
+        lk = SCREENCAP_LOCKS.setdefault(serial, threading.Lock())
+    if not lk.acquire(timeout=4.0):
+        return b""
+    try:
+        r = subprocess.run(
+            [ADB_EXE, "-s", serial, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=8,
+        )
+        if r.returncode == 0 and r.stdout[:8] == b"\x89PNG\r\n\x1a\n":
+            return r.stdout
+        return b""
+    except Exception:
+        return b""
+    finally:
+        lk.release()
+
+
+def send_input_event(serial: str, kind: str, x1: int = 0, y1: int = 0, x2: int = 0, y2: int = 0, code: int = 0, text: str = ""):
+    if not serial:
+        return
+    ensure_connected(serial)
+    if kind == "tap":
+        run_adb("shell", "input", "tap", str(int(x1)), str(int(y1)), serial=serial, timeout=6)
+    elif kind == "swipe":
+        run_adb("shell", "input", "swipe", str(int(x1)), str(int(y1)), str(int(x2)), str(int(y2)), "260", serial=serial, timeout=6)
+    elif kind == "key":
+        run_adb("shell", "input", "keyevent", str(int(code)), serial=serial, timeout=6)
+    elif kind == "text" and text:
+        _adb_type_text(serial, text)
+
+
+def apply_device_proxy(serial: str, raw_proxy: str):
+    val = (raw_proxy or "").strip()
+    if not serial or not val:
+        return
+    ensure_connected(serial)
+    # Hỗ trợ dạng host:port (hoặc lấy host:port từ chuỗi nhập)
+    host_port = val.split("@")[-1]
+    parts = host_port.split(":")
+    if len(parts) >= 2:
+        hp = f"{parts[0].strip()}:{parts[1].strip()}"
+    else:
+        add_log(f"[!] Định dạng Proxy chưa hợp lệ: {val}", serial)
+        return
+    run_adb("shell", "settings", "put", "global", "http_proxy", hp, serial=serial, timeout=8)
+    DEVICE_PROXY[serial] = {"raw": val, "display": hp}
+    add_log(f"[OK] Đã gắn Proxy: {hp}", serial)
+
+
+def clear_device_proxy(serial: str):
+    if not serial:
+        return
+    ensure_connected(serial)
+    run_adb("shell", "settings put global http_proxy :0; settings delete global http_proxy", serial=serial, timeout=8)
+    DEVICE_PROXY.pop(serial, None)
+    add_log("[OK] Đã xóa cấu hình Proxy (dùng mạng mặc định).", serial)
+
+
+def quick_check_device(serial: str):
+    if not serial:
+        return
+    ensure_connected(serial)
+    root_ok = ensure_adb_root(serial)
+    out_acc = run_adb("shell", "dumpsys", "account", serial=serial, timeout=8).stdout or ""
+    accs = re.findall(r"Account \{name=([^,]+), type=com\.google\}", out_acc)
+    pxy = run_adb("shell", "settings", "get", "global", "http_proxy", serial=serial, timeout=6).stdout.strip()
+    if pxy in ("", "null", ":0"):
+        pxy = "Mặc định"
+    g1_ok = "package:" in (run_adb("shell", "pm", "path", "com.google.android.apps.subscriptions.red", serial=serial, timeout=6).stdout or "")
+    ps_ok = "package:" in (run_adb("shell", "pm", "path", "com.android.vending", serial=serial, timeout=6).stdout or "")
+    add_log(
+        f"[Check nhanh] Root={'OK' if root_ok else 'NO'} | Gmail={', '.join(accs) if accs else 'Trống'} | "
+        f"One={'OK' if g1_ok else 'Thiếu'} | Play={'OK' if ps_ok else 'Thiếu'} | Proxy={pxy}",
+        serial,
+    )
+    set_device_status(serial, f"Check xong • {'Có Gmail' if accs else 'Chưa đăng nhập'}")
+
+
+def reset_new_acc(serial: str):
+    if not _try_acquire_device(serial, "Acc mới"):
+        return
+    try:
+        ev = MONITOR_STOP.pop(serial, None)
+        if ev:
+            ev.set()
+        set_device_status(serial, "Đang dọn Acc mới...")
+        ensure_connected(serial)
+        add_log("=== Xóa app + Xóa acc cũ + Add acc mới ===", serial)
+        pkgs = [
+            ("Google One", "com.google.android.apps.subscriptions.red"),
+            ("Play Store", "com.android.vending"),
+            ("GMS", "com.google.android.gms"),
+            ("GSF", "com.google.android.gsf"),
+        ]
+        for label, pkg in pkgs:
+            run_adb("shell", "am", "force-stop", pkg, serial=serial, timeout=8)
+            res = run_adb("shell", "pm", "clear", pkg, serial=serial, timeout=12).stdout.strip()
+            add_log(f"[OK] Đã xóa {label} ({res or 'OK'})", serial)
+        block_google_auto_updates(serial, force=True)
+        if has_google_account(serial):
+            remove_accounts_flow(serial)
+        with BUSY_LOCK:
+            PENDING_SERIAL_EMAIL.pop(serial, None)
+            MANUAL_HOLD_SERIALS.pop(serial, None)
+        run_adb(
+            "shell", "am", "start", "-a", "android.settings.ADD_ACCOUNT_SETTINGS",
+            "--esa", "account_types", "com.google", "--activity-clear-top",
+            serial=serial, timeout=10,
+        )
+        set_device_status(serial, "Sẵn sàng thêm Acc mới")
+        add_log("[OK] Đã mở màn hình đăng nhập tài khoản mới!", serial)
+    finally:
+        _release_device(serial)
+
+
+def cleanup_frida_bridge(serial: str, frida_port: int):
+    if not serial:
+        return
+    ensure_connected(serial)
+    run_adb("forward", "--remove", f"tcp:{frida_port}", serial=serial, timeout=6)
+    run_adb("shell", "am force-stop com.google.android.apps.subscriptions.red", serial=serial, timeout=6)
+    _release_device(serial)
+    set_device_status(serial, "Đã làm mới kết nối Frida")
+    add_log(f"[OK] Đã dọn cổng Frida ({frida_port}) & làm mới Google One.", serial)
+
+
+def monitor_order_120s(serial: str, duration: int = 120):
+    prev = MONITOR_STOP.get(serial)
+    if prev:
+        prev.set()
+    stop_ev = threading.Event()
+    MONITOR_STOP[serial] = stop_ev
+    add_log(f"[*] Theo dõi thanh toán ({duration}s)...", serial)
+    start_t = time.time()
+    tick = 0
+    while not stop_ev.is_set():
+        elapsed = int(time.time() - start_t)
+        rem = duration - elapsed
+        if rem <= 0:
+            add_log("[!] Hết giờ theo dõi.", serial)
+            set_device_status(serial, "Hết giờ theo dõi")
+            return
+        set_device_status(serial, f"Đã mở đơn $0.00 — Đang theo dõi ({rem}s)")
+        time.sleep(4.0)
+        tick += 1
+        if stop_ev.is_set():
+            return
+        if tick % 2 == 0:
+            nodes = dump_ui_nodes(serial)
+            texts = " | ".join((n.attrib.get("text") or "") for n in nodes).lower()
+            if any(k in texts for k in ("subscribed", "đã đăng ký", "payment successful", "thanh toán thành công", "manage subscription", "quản lý gói")):
+                add_log("✅ ĐÃ ĐĂNG KÝ THÀNH CÔNG GÓI $0.00!", serial)
+                set_device_status(serial, "✅ Đã lên Pro thành công!")
+                return
+
+
+def run_pro_trials_one(
+    serial: str,
+    frida_port: int,
+    scan_only: bool,
+    _already_locked: bool = False,
+    standard_6: bool = True,
+    clear_g1: bool = False,
+    auto_monitor: bool = True,
+):
     label = "Quét gói" if scan_only else "Mở Pop"
     if not _already_locked and not _try_acquire_device(serial, label):
         return
+    opened_pop = False
     try:
+        set_device_status(serial, f"Đang {label.lower()}...")
         if not ensure_adb_root(serial):
             add_log(f"[X] Máy {serial} chưa kết nối ADB — hãy bật máy hoặc bấm Làm mới.", serial)
+            set_device_status(serial, "Chưa kết nối ADB")
             return
         g1_check = run_adb("shell", "pm", "path", "com.google.android.apps.subscriptions.red", serial=serial, timeout=8).stdout or ""
         if "package:" not in g1_check:
             add_log("[*] Máy này chưa cài Google One — tự động cài đặt từ backup_apk...", serial)
             install_google_one(serial)
-        add_log(f"[*] Đang khởi động CH Play & Google One ({label})...", serial)
+        if clear_g1:
+            add_log("[*] Xóa cache Google One trước khi mở đơn...", serial)
+            run_adb("shell", "am", "force-stop", "com.google.android.apps.subscriptions.red", serial=serial, timeout=8)
+            run_adb("shell", "pm", "clear", "com.google.android.apps.subscriptions.red", serial=serial, timeout=10)
+        add_log(f"[*] Đang khởi động CH Play & Google One ({label}{' • 6 gói chuẩn' if standard_6 else ' • Full SKU'})...", serial)
         run_adb("shell", "monkey", "-p", "com.android.vending", "-c", "android.intent.category.LAUNCHER", "1", serial=serial, timeout=10)
         time.sleep(2.5)
         run_adb("shell", "monkey", "-p", "com.google.android.apps.subscriptions.red", "-c", "android.intent.category.LAUNCHER", "1", serial=serial, timeout=10)
@@ -1399,6 +1609,8 @@ def run_pro_trials_one(serial: str, frida_port: int, scan_only: bool, _already_l
             "--frida-port",
             str(frida_port),
         ]
+        if standard_6:
+            cmd += ["--skus", STANDARD_6_SKUS]
         if scan_only:
             cmd.append("--scan")
         proc = subprocess.Popen(
@@ -1415,24 +1627,34 @@ def run_pro_trials_one(serial: str, frida_port: int, scan_only: bool, _already_l
             RUNNING_PROCS.add(proc)
         try:
             for line in proc.stdout:
+                if "收银台已拉起" in line:
+                    opened_pop = True
                 formatted = _format_pro_trial_line(line, scan_only)
                 if formatted:
                     add_log(formatted, serial)
             rc = proc.wait()
             if rc != 0:
                 add_log(f"[!] Tiến trình kết thúc với mã {rc}.", serial)
+                set_device_status(serial, f"Lỗi {label} (mã {rc})")
+            elif scan_only:
+                set_device_status(serial, "Đã quét gói xong")
         finally:
             with RUNNING_PROCS_LOCK:
                 RUNNING_PROCS.discard(proc)
     finally:
         if not _already_locked:
             _release_device(serial)
+    if opened_pop and not scan_only:
+        if auto_monitor:
+            threading.Thread(target=monitor_order_120s, args=(serial, 120), daemon=True).start()
+        else:
+            set_device_status(serial, "Đã mở đơn $0.00")
 
 
-def run_pro_trials_parallel(serials, scan_only: bool):
+def run_pro_trials_parallel(serials, scan_only: bool, standard_6: bool = True, clear_g1: bool = False):
     def _worker(pair):
         idx, serial = pair
-        run_pro_trials_one(serial, _frida_port_for_serial(serial, idx), scan_only)
+        run_pro_trials_one(serial, _frida_port_for_serial(serial, idx), scan_only, standard_6=standard_6, clear_g1=clear_g1)
 
     with ThreadPoolExecutor(max_workers=max(1, len(serials))) as ex:
         list(ex.map(_worker, enumerate(serials)))
@@ -1466,750 +1688,10 @@ def fix_and_retry_parallel(serials):
         list(ex.map(_worker, enumerate(serials)))
 
 
-HTML_PAGE = """<!doctype html>
-<html lang="vi">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Google AI Pro Trial Manager</title>
-<style>
-  :root {
-    --bg: #070b14;
-    --surface: #0f172a;
-    --surface-2: #1e293b;
-    --border: rgba(148,163,184,0.16);
-    --border-hi: rgba(59,130,246,0.55);
-    --text: #f8fafc;
-    --muted: #94a3b8;
-    --accent: #3b82f6;
-    --green: #10b981;
-    --red: #ef4444;
-    --amber: #f59e0b;
-    --radius: 14px;
-    --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    min-height: 100vh;
-    background:
-      radial-gradient(900px 400px at 8% -10%, rgba(16,185,129,0.12), transparent 60%),
-      radial-gradient(800px 380px at 95% 0%, rgba(59,130,246,0.14), transparent 55%),
-      var(--bg);
-    color: var(--text);
-    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-    padding: 16px 20px 28px;
-  }
-  .shell { max-width: 1360px; margin: 0 auto; display: grid; gap: 14px; }
-
-  /* Header + Quick Guide */
-  .topbar {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-    background: rgba(15,23,42,0.92);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 14px 18px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.3);
-  }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo {
-    width: 40px; height: 40px; border-radius: 11px;
-    background: linear-gradient(135deg, #10b981, #3b82f6);
-    display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff;
-  }
-  .brand h1 { margin: 0; font-size: 17px; font-weight: 700; }
-  .brand p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
-  .stats { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    background: rgba(7,11,20,0.75); border: 1px solid var(--border);
-    padding: 6px 12px; border-radius: 999px; font-size: 12.5px; color: var(--muted);
-  }
-  .pill b { color: var(--text); font-family: var(--mono); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(16,185,129,0.22); }
-
-  .steps-strip {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
-  }
-  @media (max-width: 900px) { .steps-strip { grid-template-columns: 1fr; } }
-  .step-item {
-    display: flex; align-items: center; gap: 10px;
-    background: rgba(15,23,42,0.65); border: 1px solid var(--border);
-    border-radius: 12px; padding: 9px 13px; font-size: 12.5px; color: #cbd5e1;
-  }
-  .step-num {
-    width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
-    background: rgba(59,130,246,0.2); color: #60a5fa;
-    display: grid; place-items: center; font-weight: 700; font-size: 12px;
-  }
-
-  /* Main 2-column grid */
-  .grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(380px, 0.95fr); gap: 14px; align-items: start; }
-  @media (max-width: 1040px) { .grid { grid-template-columns: 1fr; } }
-  .col { display: grid; gap: 14px; }
-
-  /* Cards */
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px 18px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.22);
-  }
-  .card.primary-card {
-    border-color: rgba(16,185,129,0.32);
-    background: linear-gradient(180deg, rgba(16,185,129,0.05) 0%, var(--surface) 90px);
-  }
-  .card-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    margin-bottom: 12px;
-  }
-  .card-title {
-    display: flex; align-items: center; gap: 8px;
-    font-size: 14.5px; font-weight: 700; color: #f1f5f9;
-  }
-
-  /* Buttons */
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  button {
-    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    border: 1px solid transparent; border-radius: 10px;
-    padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
-    color: #fff; background: #2563eb;
-    transition: filter .15s ease, transform .08s ease, border-color .15s ease;
-  }
-  button:hover { filter: brightness(1.1); }
-  button:active { transform: scale(0.99); }
-  button.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
-  button.green { background: linear-gradient(180deg, #10b981, #059669); box-shadow: 0 4px 14px rgba(16,185,129,0.28); }
-  button.purple { background: linear-gradient(180deg, #6366f1, #4f46e5); }
-  button.amber { background: linear-gradient(180deg, #f59e0b, #d97706); color: #090d16; font-weight: 700; }
-  button.red { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.38); }
-  button.red:hover { background: #dc2626; color: #fff; }
-  button.ghost { background: rgba(30,41,59,0.75); color: #cbd5e1; border-color: var(--border); }
-  button.ghost:hover { border-color: rgba(148,163,184,0.4); color: #fff; }
-  button.hero { padding: 12px 18px; font-size: 14px; border-radius: 11px; }
-
-  /* Inputs & Stepper */
-  textarea {
-    width: 100%; min-height: 92px;
-    background: #070b14; color: #f8fafc;
-    border: 1px solid rgba(148,163,184,0.24); border-radius: 11px;
-    padding: 11px 13px; font-size: 13px; font-family: var(--mono); line-height: 1.55;
-    resize: vertical; outline: none; transition: border-color .15s ease, box-shadow .15s ease;
-  }
-  textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(16,185,129,0.16); }
-
-  .worker-box {
-    display: inline-flex; align-items: center; gap: 4px;
-    background: #070b14; border: 1px solid var(--border); border-radius: 11px;
-    padding: 4px 6px; height: 44px;
-  }
-  .worker-box span { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
-  .worker-box button { width: 28px; height: 32px; padding: 0; border-radius: 7px; font-size: 15px; }
-  .worker-box input {
-    width: 30px; background: transparent; color: #38bdf8; border: none;
-    font-family: var(--mono); font-weight: 700; font-size: 14px; text-align: center; outline: none;
-  }
-  input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-
-  /* Device list */
-  .dev-list { display: grid; gap: 9px; }
-  .dev-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    background: #090e1a; border: 1px solid var(--border);
-    border-radius: 12px; padding: 11px 14px; cursor: pointer;
-    transition: border-color .15s ease, background .15s ease;
-  }
-  .dev-item:hover { border-color: rgba(148,163,184,0.34); }
-  .dev-item.active { border-color: var(--border-hi); background: rgba(59,130,246,0.07); }
-  .dev-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .dev-item input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; margin: 0; }
-  .dev-title { font-weight: 700; font-size: 13.5px; color: #f8fafc; }
-  .dev-sub { font-family: var(--mono); font-size: 12px; color: var(--muted); }
-  .chip {
-    font-size: 12px; padding: 3px 9px; border-radius: 999px;
-    background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.16);
-  }
-  .chip.acc { background: rgba(16,185,129,0.14); color: #34d399; border-color: rgba(16,185,129,0.3); font-weight: 600; }
-  .chip.pending { background: rgba(245,158,11,0.15); color: #fbbf24; border-color: rgba(245,158,11,0.35); font-weight: 600; }
-  .chip.busy { background: rgba(59,130,246,0.18); color: #60a5fa; border-color: rgba(59,130,246,0.4); font-weight: 600; }
-  .chip.empty { color: var(--muted); }
-  button:disabled, button.cooling { opacity: 0.48; pointer-events: none; filter: grayscale(0.25); }
-
-  .bulk-bar {
-    margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  }
-
-  /* Advanced panel */
-  details.adv-panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 18px; }
-  details.adv-panel summary { cursor: pointer; font-size: 13.5px; font-weight: 600; color: var(--muted); user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; }
-  details.adv-panel summary:hover { color: var(--text); }
-  details.adv-panel summary::-webkit-details-marker { display: none; }
-  details.adv-panel summary::after { content: "▾ Mở rộng"; font-size: 12px; }
-  details.adv-panel[open] summary::after { content: "▴ Thu gọn"; }
-  details.adv-panel[open] .adv-body { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 10px; }
-
-  .totp-box {
-    display: inline-flex; align-items: center; gap: 8px;
-    background: #070b14; border: 1px solid rgba(16,185,129,0.32);
-    border-radius: 9px; padding: 5px 12px; cursor: pointer;
-  }
-  .totp-code { font-family: var(--mono); font-size: 16px; font-weight: 800; letter-spacing: 2px; color: #34d399; }
-  .totp-rem { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
-  .action-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
-  .action-grid button { width: 100%; padding: 8px 10px; font-size: 12.5px; }
-
-  /* Right Console + Filter Tabs */
-  .console-card { position: sticky; top: 16px; display: flex; flex-direction: column; height: calc(100vh - 115px); min-height: 520px; }
-  .filter-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
-  .ftab {
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer;
-    background: #090e1a; color: var(--muted); border: 1px solid var(--border);
-  }
-  .ftab.active { background: rgba(59,130,246,0.2); color: #60a5fa; border-color: rgba(59,130,246,0.45); }
-  .terminal {
-    flex: 1; background: #050811; border: 1px solid var(--border); border-radius: 12px;
-    padding: 12px 14px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.6;
-  }
-  .log-line { white-space: pre-wrap; word-break: break-word; padding: 1px 0; color: #cbd5e1; }
-  .log-ok { color: #34d399; }
-  .log-banner {
-    color: #ecfdf5; background: rgba(16,185,129,0.18); border-left: 3px solid #10b981;
-    padding: 4px 8px; margin: 3px 0; border-radius: 4px; font-weight: 700;
-  }
-  .log-err { color: #f87171; }
-  .log-warn { color: #fbbf24; }
-  .log-info { color: #60a5fa; }
-  .log-ts { color: #475569; margin-right: 5px; }
-
-  .toast {
-    position: fixed; right: 22px; bottom: 22px; z-index: 99;
-    background: #1e293b; color: #f8fafc; border: 1px solid rgba(59,130,246,0.5);
-    padding: 10px 16px; border-radius: 12px; font-size: 13px; font-weight: 500;
-    box-shadow: 0 12px 30px rgba(0,0,0,0.45);
-    opacity: 0; transform: translateY(10px); pointer-events: none; transition: all .2s ease;
-  }
-  .toast.show { opacity: 1; transform: translateY(0); }
-</style>
-</head>
-<body>
-<div class="shell">
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo">G1</div>
-      <div>
-        <h1>Google AI Pro Trial Manager</h1>
-        <p>Tự động 1 máy = 1 tài khoản • Có xác minh sẽ tự dừng chờ • Chạy song song độc lập</p>
-      </div>
-    </div>
-    <div class="stats">
-      <span class="pill"><span class="dot"></span> Đang hoạt động</span>
-      <span class="pill">Máy đang bật: <b id="statOnline">0</b></span>
-      <span class="pill">Tài khoản chờ: <b id="statCreds">0</b></span>
-      <button class="sm ghost" onclick="createDesktopShortcut()" title="Tạo nút bấm mở nhanh ngoài màn hình Desktop">📌 Ghim nút ra Desktop</button>
-    </div>
-  </header>
-
-  <div class="steps-strip">
-    <div class="step-item"><span class="step-num">1</span><span>Dán 1 hoặc nhiều dòng <code>email|matkhau|2fa</code> vào ô bên dưới</span></div>
-    <div class="step-item"><span class="step-num">2</span><span>Bấm <b>Chạy Tự Động</b> (nếu hỏi SĐT/xác minh, tự bấm trên giả lập)</span></div>
-    <div class="step-item"><span class="step-num">3</span><span>Khi Pop hiện <b>US$0.00</b> trên giả lập → bấm <b>Đăng ký</b> (lỗi thì bấm <b>Fix lỗi</b>)</span></div>
-  </div>
-
-  <main class="grid">
-    <div class="col">
-      <!-- BƯỚC 1: NHẬP TÀI KHOẢN & CHẠY TỰ ĐỘNG -->
-      <section class="card primary-card">
-        <div class="card-head">
-          <div class="card-title">🚀 Bảng Chạy Tự Động</div>
-          <div class="row">
-            <span id="credHint" style="font-size:12px;color:var(--muted);">Chưa dán tài khoản</span>
-            <button class="sm ghost" onclick="clearCredsBox()">Xóa trắng ô</button>
-          </div>
-        </div>
-        <div style="margin-bottom:12px;">
-          <textarea id="creds" oninput="updateCredCount()" placeholder="Dán danh sách tài khoản (mỗi dòng 1 nick):&#10;email1@gmail.com|MatKhau123|ma_2fa_neu_co&#10;email2@gmail.com|MatKhau456|ma_2fa_neu_co"></textarea>
-        </div>
-        <div class="row">
-          <button class="green hero" style="flex:1.6;" onclick="runEmulatorAutoFlow(false, true)">🚀 Chạy Tự Động (Đăng nhập → Mở Pop)</button>
-          <button class="purple hero" style="flex:1;" onclick="runEmulatorAutoFlow(false, false)">🔑 Chỉ Đăng nhập</button>
-          <div class="worker-box" title="Số luồng chạy cùng lúc (cố định tối đa 2 MuMu)">
-            <span>Luồng</span>
-            <button class="ghost" type="button" onclick="stepWorkers(-1)">−</button>
-            <input type="number" id="autoWorkers" value="2" min="1" max="2">
-            <button class="ghost" type="button" onclick="stepWorkers(1)">＋</button>
-          </div>
-          <button class="red hero" onclick="stopAutoFlow()">⏹ Dừng</button>
-        </div>
-      </section>
-
-      <!-- BƯỚC 2: DANH SÁCH MÁY GIẢ LẬP -->
-      <section class="card">
-        <div class="card-head">
-          <div class="card-title">📱 Danh sách Máy Giả Lập</div>
-          <div class="row">
-            <button class="sm purple" onclick="createAndroid12()">＋ Tạo thêm máy A12</button>
-            <button class="sm ghost" onclick="refreshDevices()">↻ Làm mới</button>
-          </div>
-        </div>
-
-        <div id="devList" class="dev-list">
-          <div style="color:var(--muted);font-size:13px;">Đang quét thiết bị...</div>
-        </div>
-
-        <div class="bulk-bar">
-          <div class="row" style="gap:6px;">
-            <button class="sm ghost" onclick="selectAll(true)">Chọn hết</button>
-            <button class="sm ghost" onclick="selectAll(false)">Bỏ chọn</button>
-            <span style="font-size:12px;color:var(--muted);">Đã tích: <b id="statSelected" style="color:#fff;">0</b></span>
-          </div>
-          <div class="row" style="gap:6px;">
-            <button class="sm green" onclick="doAction('/api/run_trials', {scan:false}, 'Đang mở Pop thanh toán cho các máy đã chọn...')">💳 Mở Pop (đã tích)</button>
-            <button class="sm amber" onclick="doAction('/api/fix_and_retry', null, 'Đang xóa cache & chạy lại các máy đã tích...')">🛠 Fix lỗi (đã tích)</button>
-            <button class="sm ghost" onclick="doAction('/api/clean_all', null, 'Đang dọn sạch các máy đã tích...')">🧹 Dọn sạch</button>
-            <button class="sm ghost" onclick="shutdownSelected()">⏹ Tắt</button>
-            <button class="sm red" onclick="deleteSelected()">🗑 Xóa</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- BƯỚC 3: CÔNG CỤ PHỤ (THU GỌN) -->
-      <details class="adv-panel">
-        <summary><span>⚙ Công cụ phụ &amp; Lấy mã 2FA thủ công</span></summary>
-        <div class="adv-body">
-          <div class="row">
-            <button class="ghost sm" onclick="runEmulatorAutoFlow(true, true)">▶ Chạy thử 1 dòng đầu</button>
-            <button class="ghost sm" onclick="doAction('/api/fill_totp', null, 'Đang điền mã 2FA...')">🔑 Tự gõ 2FA vào máy chọn</button>
-            <button class="ghost sm" onclick="getTotp()">Copy mã 2FA</button>
-            <div class="totp-box" onclick="getTotp()" title="Bấm để lấy & copy mã 2FA của dòng đầu">
-              <span class="totp-code" id="totp">------</span>
-              <span class="totp-rem" id="totpRem"></span>
-            </div>
-          </div>
-          <div class="action-grid">
-            <button class="ghost" onclick="doAction('/api/run_trials', {scan:true}, 'Đang quét SKU (--scan)...')">🔍 Chỉ kiểm tra gói (--scan)</button>
-            <button class="ghost" onclick="rotateAndroid12()">🔄 Xóa máy cũ → Tạo mới</button>
-            <button class="ghost" onclick="doAction('/api/remove_account', null, 'Đang gỡ tài khoản...')">👤 Chỉ gỡ tài khoản</button>
-            <button class="ghost" onclick="doAction('/api/clear_play', null, 'Đang xóa DL Play Store...')">Xóa cache CH Play</button>
-            <button class="ghost" onclick="doAction('/api/clear_one', null, 'Đang xóa DL Google One...')">Xóa cache Google One</button>
-            <button class="ghost" onclick="doAction('/api/open_payments', null, 'Đang mở Hồ sơ thanh toán...')">💳 Mở trang Thanh toán</button>
-            <button class="ghost" onclick="doAction('/api/open_accounts', null, 'Đang mở Settings → TK...')">⚙ Mở Cài đặt tài khoản</button>
-            <button class="ghost" onclick="doAction('/api/block_play_update', null, 'Đang chặn tự động update CH Play...')">🛡 Chặn Update CH Play</button>
-            <button class="ghost" onclick="doAction('/api/install_backup', null, 'Đang cài APK Backup...')">📦 Cài lại Google One/Play</button>
-          </div>
-        </div>
-      </details>
-    </div>
-
-    <!-- CỘT PHẢI: NHẬT KÝ CÓ BỘ LỌC THEO MÁY -->
-    <aside class="card console-card">
-      <div class="card-head" style="margin-bottom:8px;">
-        <div class="card-title">💻 Nhật ký trực tiếp</div>
-        <div class="row">
-          <button class="sm ghost" onclick="copyLogs()">Copy</button>
-          <button class="sm ghost" onclick="clearLogs()">Xóa log</button>
-        </div>
-      </div>
-      <div id="logFilters" class="filter-tabs">
-        <button class="ftab active" onclick="setLogFilter('')">Tất cả</button>
-      </div>
-      <div id="logs" class="terminal"></div>
-    </aside>
-  </main>
-</div>
-
-<div id="toast" class="toast"></div>
-
-<script>
-let checkedSet = new Set();
-let rawLogs = [];
-let currentLogFilter = '';
-let toastTimer = null;
-
-function showToast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
-}
-
-let lastActionTs = 0;
-
-// Chống bấm nháy liên tục làm chồng chéo quy trình trên giao diện
-document.addEventListener('click', (e) => {
-  const btn = e.target.closest('button');
-  if (!btn) return;
-  if (btn.classList.contains('ftab') || btn.closest('.worker-box')) return;
-  const txt = (btn.textContent || '').trim();
-  if (txt.includes('Dừng') || txt.includes('Chọn') || txt.includes('Bỏ chọn') || txt.includes('Copy') || txt.includes('Xóa log')) return;
-  if (btn.classList.contains('cooling')) {
-    e.preventDefault();
-    e.stopPropagation();
-    return;
-  }
-  btn.classList.add('cooling');
-  setTimeout(() => btn.classList.remove('cooling'), 2000);
-}, true);
-
-async function api(path, body) {
-  const r = await fetch(path, {
-    method: 'POST',
-    headers: {'Content-Type':'application/json'},
-    body: JSON.stringify(body || {})
-  });
-  const data = await r.json();
-  if (data && data.debounced) {
-    showToast('Thao tác vừa bấm rồi — vui lòng đợi vài giây!');
-  }
-  return data;
-}
-
-function getSelectedSerials() {
-  return Array.from(document.querySelectorAll('.dev-chk:checked')).map(el => el.value);
-}
-
-function stepWorkers(delta) {
-  const wEl = document.getElementById('autoWorkers');
-  const cur = parseInt(wEl.value, 10) || 1;
-  wEl.value = Math.min(2, Math.max(1, cur + delta));
-}
-
-function clearCredsBox() {
-  const ta = document.getElementById('creds');
-  if (!ta.value.trim()) return;
-  ta.value = '';
-  updateCredCount();
-}
-
-function updateStats() {
-  const all = document.querySelectorAll('.dev-chk');
-  const online = document.querySelectorAll('.dev-chk[data-started="1"]');
-  const sel = getSelectedSerials();
-  document.getElementById('statOnline').textContent = online.length;
-  document.getElementById('statSelected').textContent = sel.length;
-  all.forEach(cb => cb.closest('.dev-item')?.classList.toggle('active', cb.checked));
-}
-
-function updateCredCount() {
-  const raw = document.getElementById('creds').value || '';
-  const cnt = raw.split(/\\r?\\n/).filter(x => x.trim()).length;
-  const el = document.getElementById('statCreds');
-  if (el) el.textContent = cnt;
-  const hint = document.getElementById('credHint');
-  const wEl = document.getElementById('autoWorkers');
-  if (cnt > 0) {
-    const w = Math.min(2, cnt);
-    if (wEl) wEl.value = w;
-    if (hint) hint.textContent = cnt > 2 ? `Đã nhập ${cnt} nick → chạy 2 máy/lượt (tối đa 2 MuMu)` : `Đã nhập ${cnt} tài khoản → chạy ${w} luồng`;
-  } else {
-    if (hint) hint.textContent = 'Chưa dán tài khoản';
-  }
-}
-
-function selectAll(flag) {
-  document.querySelectorAll('.dev-chk').forEach(el => {
-    el.checked = flag;
-    if (flag) checkedSet.add(el.value); else checkedSet.delete(el.value);
-  });
-  updateStats();
-}
-
-async function refreshDevices() {
-  try {
-    const prev = getSelectedSerials();
-    if (prev.length) checkedSet = new Set(prev);
-    const d = await api('/api/devices', {});
-    const box = document.getElementById('devList');
-    box.innerHTML = '';
-    const items = d.items || [];
-    if (!items.length) {
-      box.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:10px 4px;">Chưa có máy giả lập nào. Bạn cứ dán tài khoản bấm <b>Chạy Tự Động</b> (hệ thống tự tạo máy) hoặc bấm <b>＋ Tạo thêm máy A12</b>.</div>';
-      updateStats();
-      return;
-    }
-    items.forEach((it, idx) => {
-      const isChecked = checkedSet.size ? checkedSet.has(it.serial) : (it.started && idx === 0);
-      if (isChecked) checkedSet.add(it.serial);
-      const hasAcc = it.accounts && it.accounts.length > 0;
-      const accHtml = hasAcc
-        ? `<span class="chip acc">✓ ${escHtml(it.accounts.join(', '))}</span>`
-        : (it.manual_hold
-            ? `<span class="chip pending">⏸ Chờ bạn xác minh: ${escHtml(it.manual_hold)}</span>`
-            : (it.pending_email
-                ? `<span class="chip pending">⏳ Đang giữ: ${escHtml(it.pending_email)}</span>`
-                : `<span class="chip empty">${it.started ? 'Máy trống (Sẵn sàng)' : 'Đang tắt'}</span>`));
-      const busyHtml = it.busy_action
-        ? `<span class="chip busy">⚡ Đang chạy: ${escHtml(it.busy_action)}</span>`
-        : '';
-      const disAttr = it.busy_action ? 'disabled' : '';
-      const statusDot = it.started
-        ? `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#10b981;box-shadow:0 0 8px #10b981;"></span>`
-        : `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#64748b;"></span>`;
-      const tabTitle = it.index !== '' ? `Máy Tab ${it.index}` : (it.name || 'Máy ADB');
-      const portSub = it.port ? `:${it.port}` : it.serial;
-      const actionsHtml = it.started
-        ? `<button class="sm green" ${disAttr} title="Mở bảng thanh toán Google AI Pro" onclick="event.preventDefault();event.stopPropagation();runTrialPort('${it.serial}')">💳 Mở Pop</button>
-           <button class="sm amber" ${disAttr} title="Xóa cache CH Play + Google One rồi mở lại Pop" onclick="event.preventDefault();event.stopPropagation();fixPort('${it.serial}')">🛠 Fix lỗi</button>
-           <button class="sm ghost" ${disAttr} title="Gỡ tài khoản & xóa sạch dữ liệu máy này" onclick="event.preventDefault();event.stopPropagation();cleanPort('${it.serial}')">🧹 Dọn</button>
-           <button class="sm ghost" title="Tắt máy giả lập này" onclick="event.preventDefault();event.stopPropagation();shutdownPort('${it.index}','${it.serial}')">⏹ Tắt</button>`
-        : `<button class="sm purple" onclick="event.preventDefault();event.stopPropagation();launchPort('${it.index}','${it.serial}')">▶ Bật máy</button>`;
-      const delBtn = `<button class="sm red" title="Xóa hẳn tab giả lập này" onclick="event.preventDefault();event.stopPropagation();deletePort('${it.index}','${it.serial}')">🗑</button>`;
-
-      const row = document.createElement('label');
-      row.className = 'dev-item' + (isChecked ? ' active' : '');
-      if (!it.started) row.style.opacity = '0.72';
-      row.innerHTML = `
-        <div class="dev-left">
-          <input type="checkbox" class="dev-chk" data-started="${it.started ? '1' : '0'}" value="${it.serial}" ${isChecked ? 'checked' : ''}>
-          ${statusDot}
-          <span class="dev-title">${escHtml(tabTitle)}</span>
-          <span class="dev-sub">${escHtml(portSub)}</span>
-          ${accHtml}
-          ${busyHtml}
-        </div>
-        <div class="row" style="gap:6px;">
-          ${actionsHtml}
-          ${delBtn}
-        </div>
-      `;
-      const cb = row.querySelector('.dev-chk');
-      cb.addEventListener('change', () => {
-        if (cb.checked) checkedSet.add(cb.value); else checkedSet.delete(cb.value);
-        updateStats();
-      });
-      box.appendChild(row);
-    });
-    updateStats();
-  } catch (e) {}
-}
-
-async function launchPort(index, serial) {
-  showToast('Đang bật ' + (index !== '' ? ('Máy Tab ' + index) : serial) + '...');
-  await api('/api/launch_mumu', {indices: index !== '' ? [index] : [], serials: [serial]});
-  setTimeout(refreshDevices, 7000);
-}
-
-async function shutdownPort(index, serial) {
-  showToast('Đang tắt ' + (index !== '' ? ('Máy Tab ' + index) : serial) + '...');
-  await api('/api/shutdown_mumu', {indices: index !== '' ? [index] : [], serials: [serial]});
-  setTimeout(refreshDevices, 2500);
-}
-
-async function shutdownSelected() {
-  const serials = getSelectedSerials();
-  if (!serials.length) { showToast('Hãy tích chọn ít nhất 1 máy.'); return; }
-  showToast('Đang tắt các máy đã chọn...');
-  await api('/api/shutdown_mumu', {serials});
-  setTimeout(refreshDevices, 2500);
-}
-
-async function runTrialPort(serial) {
-  showToast('Đang mở Pop thanh toán trên ' + serial + '...');
-  await api('/api/run_trials', {serials: [serial], scan: false});
-}
-
-async function fixPort(serial) {
-  showToast('Đang xóa cache & mở lại Pop trên ' + serial + '...');
-  await api('/api/fix_and_retry', {serials: [serial]});
-}
-
-async function cleanPort(serial) {
-  if (!confirm('Dọn sạch CH Play, Google One và gỡ tài khoản trên máy ' + serial + '?')) return;
-  showToast('Đang dọn sạch máy ' + serial + '...');
-  await api('/api/clean_all', {serials: [serial]});
-  setTimeout(refreshDevices, 4000);
-}
-
-async function deletePort(index, serial) {
-  if (!confirm('Xóa vĩnh viễn ' + (index !== '' ? ('Máy Tab ' + index + ' (' + serial + ')') : serial) + '?')) return;
-  showToast('Đang xóa máy...');
-  await api('/api/delete_mumu', {indices: index !== '' ? [index] : [], serials: [serial]});
-  setTimeout(refreshDevices, 3000);
-}
-
-async function createAndroid12() {
-  showToast('Đang tạo máy Android 12 mới (ROOT + Google One)...');
-  await api('/api/create_a12', {});
-  setTimeout(refreshDevices, 10000);
-}
-
-async function rotateAndroid12() {
-  const serials = getSelectedSerials();
-  if (!serials.length) { showToast('Hãy tích chọn máy cũ cần thay thế.'); return; }
-  if (!confirm('Xóa máy cũ (' + serials.join(', ') + ') và tạo máy Android 12 mới sạch?')) return;
-  showToast('Đang xóa máy cũ & tạo máy Android 12 mới...');
-  await api('/api/rotate_a12', {serials});
-  setTimeout(refreshDevices, 12000);
-}
-
-async function deleteSelected() {
-  const serials = getSelectedSerials();
-  if (!serials.length) { showToast('Hãy tích chọn máy cần xóa.'); return; }
-  if (!confirm('Xóa vĩnh viễn các máy: ' + serials.join(', ') + '?')) return;
-  showToast('Đang xóa máy giả lập...');
-  await api('/api/delete_mumu', {serials});
-  setTimeout(refreshDevices, 3000);
-}
-
-async function doAction(path, extra, toastMsg) {
-  const serials = getSelectedSerials();
-  if (!serials.length) { showToast('Hãy tích chọn ít nhất 1 máy giả lập ở danh sách.'); return; }
-  const creds = document.getElementById('creds').value;
-  if (toastMsg) showToast(toastMsg);
-  await api(path, Object.assign({serials, creds}, extra || {}));
-  setTimeout(refreshDevices, 2500);
-}
-
-async function getTotp() {
-  const creds = document.getElementById('creds').value;
-  const d = await api('/api/totp', {creds});
-  if (d.code) {
-    document.getElementById('totp').textContent = d.code;
-    document.getElementById('totpRem').textContent = d.rem + 's';
-    navigator.clipboard?.writeText(d.code).catch(()=>{});
-    showToast('Đã copy mã 2FA: ' + d.code);
-  } else {
-    showToast(d.error || 'Chưa có 2FA secret ở phần thứ 3');
-  }
-}
-
-let lastFinishedId = 0;
-
-function removeFinishedEmailFromCreds(email) {
-  const target = (email || '').trim().toLowerCase();
-  if (!target) return;
-  const ta = document.getElementById('creds');
-  const lines = ta.value.split(/\\r?\\n/);
-  const kept = lines.filter(ln => {
-    const t = ln.trim();
-    if (!t) return false;
-    let em = t.split('|')[0].trim().toLowerCase();
-    if (em && !em.includes('@')) em += '@gmail.com';
-    return em !== target;
-  });
-  if (kept.length !== lines.filter(x => x.trim()).length) {
-    ta.value = kept.join('\\n');
-    updateCredCount();
-    showToast('Hoàn tất & tự xóa dòng: ' + target);
-  }
-}
-
-async function runEmulatorAutoFlow(single, runTrials) {
-  const creds = document.getElementById('creds').value.trim();
-  if (!creds) {
-    showToast('Hãy dán ít nhất 1 dòng email|matkhau|2fa vào ô trước.');
-    document.getElementById('creds').focus();
-    return;
-  }
-  const serials = getSelectedSerials();
-  const workers = single ? 1 : (parseInt(document.getElementById('autoWorkers').value, 10) || 1);
-  const modeName = runTrials ? 'Chạy Tự Động' : 'Chỉ Đăng nhập';
-  showToast(single
-    ? ('Đang ' + modeName + ' cho dòng đầu...')
-    : ('Đang ' + modeName + ' (' + workers + ' luồng song song)...'));
-  await api('/api/auto_emulator_flow', {creds, serials, single: !!single, workers, run_trials: !!runTrials});
-  setTimeout(refreshDevices, 4000);
-}
-
-async function stopAutoFlow() {
-  await api('/api/stop_auto_flow', {});
-  showToast('Đã dừng toàn bộ quy trình đang chạy.');
-}
-
-async function createDesktopShortcut() {
-  const d = await api('/api/create_shortcut', {});
-  if (d && d.ok) {
-    showToast('Đã tạo nút "Google AI Pro Manager" ngoài màn hình Desktop!');
-  } else {
-    showToast((d && d.error) || 'Không tạo được shortcut');
-  }
-}
-
-async function clearLogs() {
-  await api('/api/clear_logs', {});
-  rawLogs = [];
-  renderLogs([]);
-}
-
-function copyLogs() {
-  navigator.clipboard?.writeText(rawLogs.join('\\n')).then(() => showToast('Đã copy toàn bộ nhật ký'));
-}
-
-function escHtml(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
-
-function setLogFilter(tag) {
-  currentLogFilter = tag;
-  renderFilterTabs(rawLogs);
-  renderLogs(rawLogs);
-}
-
-function renderFilterTabs(lines) {
-  const tags = new Set();
-  lines.forEach(ln => {
-    const m = ln.match(/^\[\d\d:\d\d:\d\d\]\s+\[([^\]]+)\]/);
-    if (m && m[1]) tags.add(m[1]);
-  });
-  const bar = document.getElementById('logFilters');
-  const list = [''].concat(Array.from(tags));
-  bar.innerHTML = list.map(t => {
-    const label = !t ? 'Tất cả' : (t.startsWith('127.0.0.1:') ? ('Cổng ' + t.split(':')[1]) : t);
-    const active = t === currentLogFilter ? ' active' : '';
-    return `<button class="ftab${active}" onclick="setLogFilter('${escHtml(t)}')">${escHtml(label)}</button>`;
-  }).join('');
-}
-
-function renderLogs(lines) {
-  const el = document.getElementById('logs');
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 32;
-  const filtered = currentLogFilter
-    ? lines.filter(ln => ln.includes('[' + currentLogFilter + ']'))
-    : lines;
-  el.innerHTML = filtered.map(ln => {
-    let cls = 'log-line';
-    if (ln.includes('收银台已拉起')) cls += ' log-banner';
-    else if (ln.includes('[OK]') || ln.includes('✅')) cls += ' log-ok';
-    else if (ln.includes('[X]') || ln.includes('❌') || ln.includes('ERROR')) cls += ' log-err';
-    else if (ln.includes('[!]') || ln.includes('⚠')) cls += ' log-warn';
-    else if (ln.includes('[*]')) cls += ' log-info';
-    const m = ln.match(/^(\[\d\d:\d\d:\d\d\])\s*(.*)$/);
-    if (m) return `<div class="${cls}"><span class="log-ts">${escHtml(m[1])}</span>${escHtml(m[2])}</div>`;
-    return `<div class="${cls}">${escHtml(ln)}</div>`;
-  }).join('');
-  if (atBottom) el.scrollTop = el.scrollHeight;
-}
-
-async function pollLogs() {
-  try {
-    const r = await fetch('/api/logs');
-    const d = await r.json();
-    const lines = d.logs || [];
-    if (lines.length !== rawLogs.length || lines[lines.length-1] !== rawLogs[rawLogs.length-1]) {
-      rawLogs = lines;
-      renderFilterTabs(lines);
-      renderLogs(lines);
-    }
-    (d.finished_emails || []).forEach(ev => {
-      if (ev.id > lastFinishedId) {
-        lastFinishedId = ev.id;
-        removeFinishedEmailFromCreds(ev.email);
-        refreshDevices();
-      }
-    });
-  } catch(e) {}
-}
-
-refreshDevices();
-setInterval(pollLogs, 1000);
-setInterval(refreshDevices, 6000);
-</script>
-</body>
-</html>
-"""
+def load_ui_html() -> str:
+    tpl = os.path.join(HERE, "ui_template.html")
+    with open(tpl, "r", encoding="utf-8") as f:
+        return f.read()
 
 
 def create_desktop_shortcut():
@@ -2272,7 +1754,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path).path
         if p == "/":
-            data = HTML_PAGE.encode("utf-8")
+            data = load_ui_html().encode("utf-8")
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2283,7 +1765,31 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         elif p == "/api/logs":
             with LOGS_LOCK:
-                self._send_json({"logs": LOGS[-300:], "finished_emails": FINISHED_BROWSER_EVENTS[-50:]})
+                dev_logs = {k: v[-180:] for k, v in DEVICE_LOGS.items()}
+                dev_stat = dict(DEVICE_STATUS)
+                self._send_json({
+                    "logs": LOGS[-300:],
+                    "device_logs": dev_logs,
+                    "device_status": dev_stat,
+                    "finished_emails": FINISHED_BROWSER_EVENTS[-50:],
+                })
+        elif p == "/api/screencap":
+            qs = parse_qs(urlparse(self.path).query)
+            ser = (qs.get("serial") or [""])[0].strip()
+            png = capture_screencap_png(ser)
+            if not png:
+                self.send_response(204)
+                self.end_headers()
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(png)))
+                self.end_headers()
+                self.wfile.write(png)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -2319,8 +1825,32 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if p == "/api/clear_logs":
+            ser = (body.get("serial") or "").strip()
             with LOGS_LOCK:
-                LOGS.clear()
+                if ser:
+                    DEVICE_LOGS.pop(ser, None)
+                else:
+                    LOGS.clear()
+                    DEVICE_LOGS.clear()
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/input_event":
+            ser = serials[0] if serials else ""
+            threading.Thread(
+                target=send_input_event,
+                args=(
+                    ser,
+                    str(body.get("kind") or "tap"),
+                    int(body.get("x1") or 0),
+                    int(body.get("y1") or 0),
+                    int(body.get("x2") or 0),
+                    int(body.get("y2") or 0),
+                    int(body.get("code") or 0),
+                    str(body.get("text") or ""),
+                ),
+                daemon=True,
+            ).start()
             self._send_json({"ok": True})
             return
 
@@ -2468,7 +1998,28 @@ class Handler(BaseHTTPRequestHandler):
                 block_google_auto_updates(s, force=True)
             run_parallel(_inst_i)
         elif p == "/api/run_trials":
-            threading.Thread(target=run_pro_trials_parallel, args=(serials, bool(body.get("scan"))), daemon=True).start()
+            std6 = bool(body.get("standard_6", True))
+            cg1 = bool(body.get("clear_g1", False))
+            threading.Thread(
+                target=run_pro_trials_parallel,
+                args=(serials, bool(body.get("scan")), std6, cg1),
+                daemon=True,
+            ).start()
+        elif p == "/api/quick_check":
+            run_parallel(lambda pair: quick_check_device(pair[1]))
+        elif p == "/api/new_acc":
+            run_parallel(lambda pair: reset_new_acc(pair[1]))
+        elif p == "/api/cleanup_frida":
+            run_parallel(lambda pair: cleanup_frida_bridge(pair[1], _frida_port_for_serial(pair[1], pair[0])))
+        elif p == "/api/monitor_order":
+            run_parallel(lambda pair: monitor_order_120s(pair[1], int(body.get("duration") or 120)))
+        elif p == "/api/open_play_store":
+            run_parallel(lambda pair: (ensure_connected(pair[1]), run_adb("shell", "monkey", "-p", "com.android.vending", "-c", "android.intent.category.LAUNCHER", "1", serial=pair[1], timeout=8), add_log("[OK] Đã mở CH Play.", pair[1])))
+        elif p == "/api/set_proxy":
+            pxy = str(body.get("proxy") or "").strip()
+            run_parallel(lambda pair: apply_device_proxy(pair[1], pxy))
+        elif p == "/api/clear_proxy":
+            run_parallel(lambda pair: clear_device_proxy(pair[1]))
         elif p == "/api/fix_and_retry":
             threading.Thread(target=fix_and_retry_parallel, args=(serials,), daemon=True).start()
         elif p == "/api/create_shortcut":
