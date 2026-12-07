@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 import queue
+import random
 import re
 import select
 import shutil
@@ -113,6 +114,7 @@ COMMON_PORTS = (
 )
 PORT = 8765
 MAX_MUMU_TABS = 2
+SHARED_VISA_CARD = ""
 STANDARD_6_SKUS = (
     "g1.2tb.ai.2months_eft,g1.2tb.ai.3months_eft,g1.play.2tb.ai,"
     "g1.2tb.ai.4months_eft,g1.2tb.ai.6months_eft,g1.2tb.ai.12months_eft"
@@ -154,7 +156,14 @@ def set_device_status(serial: str, status: str):
 def add_log(msg: str, prefix: str = ""):
     ts = time.strftime("%H:%M:%S")
     tag = f"[{prefix}] " if prefix else ""
-    is_dev = bool(prefix and (prefix.startswith("127.0.0.1:") or prefix.startswith("emulator-")))
+    dev_key = ""
+    if prefix:
+        if prefix.startswith("127.0.0.1:") or prefix.startswith("emulator-"):
+            dev_key = prefix
+        else:
+            m_tab = re.fullmatch(r"Tab\s+(\d+)", prefix.strip(), re.I)
+            if m_tab:
+                dev_key = f"127.0.0.1:{16384 + int(m_tab.group(1)) * 32}"
     with LOGS_LOCK:
         for line in str(msg).splitlines():
             clean_line = line.rstrip()
@@ -164,8 +173,8 @@ def add_log(msg: str, prefix: str = ""):
             if LOGS and LOGS[-1].split("] ", 1)[-1] == body:
                 continue
             LOGS.append(f"[{ts}] {body}")
-            if is_dev:
-                dlist = DEVICE_LOGS.setdefault(prefix, [])
+            if dev_key:
+                dlist = DEVICE_LOGS.setdefault(dev_key, [])
                 if not dlist or dlist[-1].split("] ", 1)[-1] != clean_line:
                     dlist.append(f"[{ts}] {clean_line}")
                     if len(dlist) > 300:
@@ -339,7 +348,38 @@ def center_of(bounds: str):
     if len(m) != 4:
         return None
     x1, y1, x2, y2 = map(int, m)
+    if x2 <= x1 or y2 <= y1:
+        return None
     return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def tap_any_text(serial: str, candidates, exact: bool = False, nodes=None) -> bool:
+    node_list = nodes if nodes is not None else dump_ui_nodes(serial)
+    low_cands = [c.lower() for c in candidates]
+    for n in node_list:
+        for attr in ("text", "content-desc"):
+            t = (n.attrib.get(attr) or "").strip()
+            if not t:
+                continue
+            tl = t.lower()
+            matched = (tl in low_cands) if exact else any(c in tl for c in low_cands)
+            if matched:
+                pt = center_of(n.attrib.get("bounds", ""))
+                if pt:
+                    run_adb("shell", "input", "tap", str(pt[0]), str(pt[1]), serial=serial)
+                    return True
+    return False
+
+
+def _scroll_auth_down(serial: str):
+    """Cuộn nhẹ trang WebView đăng nhập lên để lộ các nút bên dưới (Try another way / Authenticator / Next)."""
+    sz = run_adb("shell", "wm", "size", serial=serial, timeout=5).stdout or ""
+    m = re.search(r"(\d+)x(\d+)", sz)
+    w, h = (int(m.group(1)), int(m.group(2))) if m else (900, 1600)
+    cx = w // 2
+    y_from = int(h * 0.74)
+    y_to = int(h * 0.28)
+    run_adb("shell", "input", "swipe", str(cx), str(y_from), str(cx), str(y_to), "260", serial=serial, timeout=6)
 
 
 def tap_text(serial: str, text_match: str, exact=False):
@@ -455,8 +495,9 @@ def block_google_auto_updates(serial: str, force: bool = False):
         return
     script = "; ".join([
         "settings put global verifier_verify_adb_installs 0",
+        "pm enable com.android.providers.downloads",
         "cmd appops set com.android.vending REQUEST_INSTALL_PACKAGES ignore",
-        "pm disable-user --user 0 com.android.providers.downloads",
+        "cmd appops set com.google.android.gms REQUEST_INSTALL_PACKAGES ignore",
         "pm disable com.android.vending/com.google.android.finsky.emergencyselfupdate.EmergencySelfUpdateService",
         "pm disable com.android.vending/com.google.android.finsky.recoverymode.safeselfupdate.SafeSelfUpdateService",
         "pm disable com.android.vending/com.google.android.finsky.services.PackageUpdateService",
@@ -480,9 +521,13 @@ def install_google_one(serial: str):
     if not g1:
         add_log("[!] Không tìm thấy backup_apk/google_one.", serial)
         return
-    add_log("Đang cài Google One từ backup_apk...", serial)
+    add_log("[*] Đang cài Google One từ backup_apk...", serial)
     r = run_adb("install-multiple", "-r", *g1, serial=serial, timeout=120)
-    add_log(r.stdout.strip() or r.stderr.strip(), serial)
+    raw_out = (r.stdout or "").strip() or (r.stderr or "").strip()
+    if raw_out.lower() == "success":
+        add_log("[OK] Đã cài đặt Google One thành công.", serial)
+    elif raw_out:
+        add_log(raw_out, serial)
 
 
 def _shutdown_and_delete_tab(idx: str, serial: str = "", reason: str = ""):
@@ -511,13 +556,14 @@ def _shutdown_and_delete_tab(idx: str, serial: str = "", reason: str = ""):
     return r
 
 
-def prune_surplus_mumu_tabs(max_tabs: int = MAX_MUMU_TABS):
+def prune_surplus_mumu_tabs(max_tabs: int = 0):
     """Nếu đang có nhiều hơn max_tabs máy MuMu, tự động xóa bớt các máy cũ đang rảnh."""
+    limit = int(max_tabs or MAX_MUMU_TABS)
     with MUMU_CREATE_LOCK:
         tabs = get_mumu_all_tabs()
-        if len(tabs) <= max_tabs:
+        if len(tabs) <= limit:
             return
-        need_del = len(tabs) - max_tabs
+        need_del = len(tabs) - limit
         with BUSY_LOCK:
             busy_snap = set(BUSY_SERIALS) | set(DEVICE_BUSY_ACTION.keys())
         candidates = [t for t in tabs if t.get("serial") not in busy_snap]
@@ -531,11 +577,12 @@ def prune_surplus_mumu_tabs(max_tabs: int = MAX_MUMU_TABS):
             _shutdown_and_delete_tab(
                 old_t["index"],
                 old_t.get("serial", ""),
-                reason=f"[*] Dư quá {max_tabs} MuMu — tự động xóa máy cũ Tab {old_t['index']} ({old_t.get('serial', '')})...",
+                reason=f"[*] Dư quá {limit} MuMu — tự động xóa máy cũ Tab {old_t['index']} ({old_t.get('serial', '')})...",
             )
 
 
-def create_android12_env(reserve_email: str = ""):
+def create_android12_env(reserve_email: str = "", expand: bool = False):
+    global MAX_MUMU_TABS
     if not os.path.exists(MUMU_MGR):
         add_log("[X] Không tìm thấy MuMuManager.exe")
         return None
@@ -543,6 +590,9 @@ def create_android12_env(reserve_email: str = ""):
     temp_boot_lock = not bool(reserve_email)
     with MUMU_CREATE_LOCK:
         tabs = get_mumu_all_tabs()
+        if expand and len(tabs) >= MAX_MUMU_TABS and MAX_MUMU_TABS < 6:
+            MAX_MUMU_TABS = min(6, len(tabs) + 1)
+            add_log(f"[*] Đã mở rộng giới hạn lên tối đa {MAX_MUMU_TABS} máy MuMu.", "Queue")
         if len(tabs) >= MAX_MUMU_TABS:
             need_del = len(tabs) - (MAX_MUMU_TABS - 1)
             with BUSY_LOCK:
@@ -589,7 +639,9 @@ def create_android12_env(reserve_email: str = ""):
         except Exception:
             expected_serial = None
 
-        add_log(f"[*] Đã tạo Tab {new_idx} (Android 12). Đang bật ROOT & cấu hình...")
+        tag_new = expected_serial or f"Tab {new_idx}"
+        set_device_status(expected_serial, f"Đang khởi động Tab {new_idx}...")
+        add_log(f"[*] Đã tạo Tab {new_idx} (Android 12) — bật ROOT & cấu hình chuẩn...", tag_new)
         run_mumu(
             "setting", "-v", str(new_idx),
             "-k", "root_permission", "-val", "true",
@@ -603,7 +655,7 @@ def create_android12_env(reserve_email: str = ""):
             "-k", "window_auto_rotate", "-val", "true",
             timeout=15,
         )
-        add_log(f"[*] Đang khởi động Tab {new_idx}...")
+        add_log(f"[*] Đang khởi động Tab {new_idx}...", tag_new)
         run_mumu("control", "-v", str(new_idx), "launch", timeout=20)
 
     serial = None
@@ -714,11 +766,22 @@ def delete_mumu_instances(serials=None, indices=None):
         _shutdown_and_delete_tab(idx, tabs_by_idx.get(str(idx), ""))
 
 
-def rotate_android12_env(serials):
-    if serials:
-        delete_mumu_instances(serials)
-        time.sleep(1.5)
+def rotate_android12_env(serials=None, indices=None):
+    if serials or indices:
+        delete_mumu_instances(serials, indices)
+        time.sleep(1.2)
     create_android12_env()
+
+
+def delete_all_mumu_instances():
+    tabs = get_mumu_all_tabs()
+    if not tabs:
+        add_log("[!] Hiện không có máy MuMu nào để xóa.", "Queue")
+        return
+    add_log(f"[*] Đang tắt và xóa toàn bộ {len(tabs)} máy MuMu...", "Queue")
+    for t in tabs:
+        _shutdown_and_delete_tab(t["index"], t.get("serial", ""))
+    add_log("[OK] Đã xóa sạch toàn bộ máy ảo MuMu!", "Queue")
 
 
 def remove_accounts_flow(serial: str):
@@ -747,31 +810,60 @@ def remove_accounts_flow(serial: str):
             break
 
 
-def fill_totp(serial: str, secret: str):
+def fill_totp(serial: str, secret: str, nodes=None) -> bool:
     ensure_connected(serial)
-    code, _ = generate_totp(secret)
+    code, rem = generate_totp(secret)
     if not code:
-        add_log("[!] Thiếu 2FA secret.", serial)
-        return
-    add_log(f"[2FA] Đang điền mã {code}...", serial)
-    edit_pt = next_pt = None
-    for n in dump_ui_nodes(serial):
+        add_log("[!] Thiếu 2FA secret (cột thứ 3 trong email|pass|2fa).", serial)
+        return False
+    if rem <= 2:
+        time.sleep(rem + 0.6)
+        code, rem = generate_totp(secret)
+    add_log(f"[*] Đang điền mã 2FA ({code}, còn {rem}s)...", serial)
+
+    node_list = nodes if nodes is not None else dump_ui_nodes(serial)
+    edit_pt = None
+    for n in node_list:
         cls = n.attrib.get("class", "")
-        txt = n.attrib.get("text", "")
+        rid = (n.attrib.get("resource-id") or "").lower()
+        if "totppin" in rid or "totp" in rid and "EditText" in cls:
+            pt = center_of(n.attrib.get("bounds", ""))
+            if pt:
+                edit_pt = pt
+                break
         if "EditText" in cls and not edit_pt:
             edit_pt = center_of(n.attrib.get("bounds", ""))
-        if "Button" in cls and txt.strip().lower() == "next":
-            next_pt = center_of(n.attrib.get("bounds", ""))
-    if edit_pt:
-        run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
-        time.sleep(0.4)
-        run_adb("shell", "input", "text", code, serial=serial)
-        time.sleep(0.4)
-        if next_pt:
-            run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
-        add_log("[OK] Đã nhập 2FA và bấm Next.", serial)
+
+    if not edit_pt:
+        _scroll_auth_down(serial)
+        time.sleep(1.0)
+        node_list = dump_ui_nodes(serial)
+        for n in node_list:
+            if "EditText" in (n.attrib.get("class") or ""):
+                edit_pt = center_of(n.attrib.get("bounds", ""))
+                if edit_pt:
+                    break
+
+    if not edit_pt:
+        add_log("[!] Không tìm thấy ô nhập mã 2FA trên màn hình.", serial)
+        return False
+
+    run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
+    time.sleep(0.5)
+    run_adb("shell", "input", "keyevent", "123", serial=serial)
+    for _ in range(8):
+        run_adb("shell", "input", "keyevent", "67", serial=serial)
+    run_adb("shell", "input", "text", code, serial=serial)
+    time.sleep(0.6)
+
+    fresh_nodes = dump_ui_nodes(serial)
+    next_pt = _find_next_button(fresh_nodes) or _find_next_button(node_list)
+    if next_pt:
+        run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
     else:
-        add_log("[!] Không tìm thấy ô nhập mã 2FA.", serial)
+        run_adb("shell", "input", "keyevent", "66", serial=serial)
+    add_log(f"[OK] Đã điền mã 2FA ({code}) và bấm Tiếp theo.", serial)
+    return True
 
 
 def has_google_account(serial: str, email: str = "") -> bool:
@@ -787,8 +879,13 @@ def has_google_account(serial: str, email: str = "") -> bool:
 def _find_next_button(nodes):
     for n in nodes:
         txt = (n.attrib.get("text") or "").strip().lower()
+        desc = (n.attrib.get("content-desc") or "").strip().lower()
         rid = (n.attrib.get("resource-id") or "").lower()
-        if txt in ("next", "tiếp theo") or rid.endswith("next"):
+        if (
+            txt in ("next", "tiếp theo", "tiếp", "verify", "xác minh")
+            or desc in ("next", "tiếp theo", "verify", "xác minh")
+            or rid.endswith("next")
+        ):
             pt = center_of(n.attrib.get("bounds", ""))
             if pt:
                 return pt
@@ -818,8 +915,14 @@ def _adb_type_text(serial: str, text: str):
             run_adb("shell", "input text s", serial=serial, timeout=6)
 
 
-def _detect_login_screen(nodes, email: str):
-    """Nhận diện màn hình đăng nhập hiện tại trên giả lập (ưu tiên Email & Password trước xác minh)."""
+def _detect_login_screen(
+    nodes,
+    email: str,
+    has_secret: bool = False,
+    totp_chosen: bool = False,
+    try_another_left: bool = False,
+):
+    """Nhận diện chính xác màn hình đăng nhập & luồng 2FA Authenticator (kể cả khi bị chặn bởi Passkey/Prompt trước)."""
     texts = []
     for n in nodes:
         t = (n.attrib.get("text") or "").strip()
@@ -841,6 +944,7 @@ def _detect_login_screen(nodes, email: str):
     edit_pt = None
     is_id_field = False
     is_pw_field = False
+    is_totp_field = False
     for n in nodes:
         cls = n.attrib.get("class", "")
         rid = (n.attrib.get("resource-id") or "").lower()
@@ -851,16 +955,22 @@ def _detect_login_screen(nodes, email: str):
                 edit_pt = pt
                 is_pw_field = True
                 break
-        if rid == "identifierid":
+        if rid == "identifierid" or rid.endswith(":id/identifierid"):
             edit_pt = center_of(n.attrib.get("bounds", ""))
             is_id_field = True
             break
+        if "totppin" in rid or ("totp" in rid and "EditText" in cls):
+            pt = center_of(n.attrib.get("bounds", ""))
+            if pt:
+                edit_pt = pt
+                is_totp_field = True
+                break
         if "EditText" in cls and not edit_pt:
             edit_pt = center_of(n.attrib.get("bounds", ""))
 
     next_pt = _find_next_button(nodes)
 
-    # 1. Ưu tiên nhận diện màn nhập MẬT KHẨU trước tiên (vì cuối trang mật khẩu hay có chữ "Thử cách khác" / "Passkey")
+    # 1. Ưu tiên nhận diện màn nhập MẬT KHẨU trước tiên
     pw_kws = ("show password", "hiện mật khẩu", "enter your password", "nhập mật khẩu", "forgot password", "quên mật khẩu")
     if edit_pt and (is_pw_field or any(k in low for k in pw_kws)):
         return "PASSWORD_INPUT", joined, edit_pt, next_pt
@@ -871,13 +981,57 @@ def _detect_login_screen(nodes, email: str):
     ):
         return "EMAIL_INPUT", joined, edit_pt, next_pt
 
-    # 3. Nhận diện Google Authenticator (2FA có mã secret)
-    if "authenticator" in low and edit_pt:
+    # 3. Màn hình gợi ý tạo Passkey sau khi đăng nhập ("Sign in with ease" / "Simplify your sign-in" / "Để sau" / "Not now")
+    passkey_upsell_kws = (
+        "sign in with ease", "simplify your sign-in", "sign in faster", "create a passkey",
+        "đăng nhập dễ dàng", "đơn giản hóa việc đăng nhập", "tạo khóa truy cập",
+    )
+    skip_kws = ("not now", "để sau", "lúc khác", "skip", "bỏ qua")
+    if not edit_pt and (any(k in low for k in passkey_upsell_kws) or ("passkey" in low and any(k in low for k in skip_kws))):
+        return "PASSKEY_UPSELL", joined, None, None
+
+    # 4. Nhận diện ô nhập mã 6 số Google Authenticator (TOTP_INPUT)
+    non_totp_code_kws = (
+        "g.co/sc", "security code", "mã bảo mật", "8-digit", "8 chữ số", "backup code", "mã dự phòng",
+        "g-", "sent to", "just sent", "đã gửi", "text message", "tin nhắn",
+        "recovery email", "email khôi phục", "confirm your recovery", "xác nhận email khôi phục",
+        "enter a phone number", "nhập số điện thoại", "recovery phone", "số điện thoại khôi phục",
+    )
+    totp_code_kws = ("6-digit code", "mã gồm 6 chữ số", "enter code", "nhập mã", "enter the code")
+    if (is_totp_field or ("authenticator" in low and edit_pt)) and not any(k in low for k in ("g.co/sc", "enter security code", "nhập mã bảo mật")):
         return "TOTP_INPUT", joined, edit_pt, next_pt
-    if "google authenticator" in low and not edit_pt:
+    if edit_pt and (totp_chosen or (has_secret and any(k in low for k in totp_code_kws))) and not any(k in low for k in non_totp_code_kws):
+        return "TOTP_INPUT", joined, edit_pt, next_pt
+
+    # 5. Nhận diện danh sách chọn phương thức 2FA (TOTP_CHOOSE)
+    choose_method_kws = (
+        "choose how you want to sign in", "chọn cách bạn muốn đăng nhập",
+        "how do you want to sign in", "chọn cách đăng nhập",
+    )
+    if ("authenticator" in low and not edit_pt) or (has_secret and not edit_pt and any(k in low for k in choose_method_kws)):
         return "TOTP_CHOOSE", joined, None, None
 
-    # 4. Các màn hình xác thực / khôi phục / vướng bảo mật => dừng 100% chờ người dùng tự xử lý
+    # 6. Nếu tài khoản CÓ 2FA secret nhưng Google đẩy vào g.co/sc ("Enter security code"), Passkey, Prompt điện thoại,
+    #    Backup code... (kể cả màn đó CÓ ô EditText!) => Tự bấm "Try another way" / "Thử cách khác" để sang Authenticator!
+    try_another_kws = (
+        "try another way", "thử cách khác", "more ways to sign in",
+        "các cách đăng nhập khác", "use another way", "dùng cách khác",
+    )
+    challenge_2fa_kws = (
+        "g.co/sc", "enter security code", "nhập mã bảo mật", "get a code to sign in", "nhận mã để đăng nhập",
+        "2-step verification", "xác minh 2 bước", "passkey", "khóa truy cập",
+        "check your", "tap yes", "kiểm tra điện thoại", "use your phone or tablet",
+    )
+    if has_secret and try_another_left:
+        if any(k in low for k in try_another_kws) or (not edit_pt and any(k in low for k in challenge_2fa_kws)):
+            return "TRY_ANOTHER_WAY", joined, None, None
+
+    if any(k in texts for k in ("I agree", "Tôi đồng ý", "MORE", "ACCEPT")) or any(
+        t.strip().lower() in ("i agree", "tôi đồng ý") for t in texts
+    ):
+        return "CONSENT", joined, None, None
+
+    # 7. Các màn hình xác thực / khôi phục / vướng bảo mật không có 2FA TOTP => chờ người dùng tự xử lý
     manual_verify_kws = (
         "verify it's you", "verify it’s you", "xác minh danh tính", "xác minh đó là bạn",
         "confirm your recovery", "xác nhận email khôi phục", "recovery email", "email khôi phục",
@@ -896,9 +1050,6 @@ def _detect_login_screen(nodes, email: str):
 
     if "check your" in low or "tap yes" in low or "kiểm tra điện thoại" in low:
         return "PROMPT_WAIT", joined, None, None
-
-    if any(k in texts for k in ("I agree", "Tôi đồng ý", "MORE", "ACCEPT")):
-        return "CONSENT", joined, None, None
 
     if not edit_pt and ("sign in to find the latest" in low or any(t.lower() in ("sign in", "đăng nhập") for t in texts)):
         return "SIGN_IN_BTN", joined, None, None
@@ -956,13 +1107,17 @@ def do_login(serial: str, email: str, password: str, secret: str):
     if AUTO_FLOW_STOP.is_set():
         return False
 
+    has_secret = bool(secret and re.sub(r"\s+", "", secret))
     auth_fg = _is_google_auth_in_foreground(serial)
     cur_nodes = [] if auth_fg else dump_ui_nodes(serial)
-    cur_screen, _, _, _ = _detect_login_screen(cur_nodes, email) if cur_nodes else ("", "", None, None)
+    cur_screen, _, _, _ = (
+        _detect_login_screen(cur_nodes, email, has_secret=has_secret, try_another_left=True)
+        if cur_nodes else ("", "", None, None)
+    )
     in_gms_auth = auth_fg or any("com.google.android.gms" in (n.attrib.get("package") or "") for n in cur_nodes)
     active_screens = (
-        "EMAIL_INPUT", "PASSWORD_INPUT", "TOTP_CHOOSE", "TOTP_INPUT",
-        "CONSENT", "MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT", "CHECKING_INFO", "WRONG_PASSWORD",
+        "EMAIL_INPUT", "PASSWORD_INPUT", "TRY_ANOTHER_WAY", "TOTP_CHOOSE", "TOTP_INPUT",
+        "PASSKEY_UPSELL", "CONSENT", "MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT", "CHECKING_INFO", "WRONG_PASSWORD",
     )
     if not AUTO_FLOW_STOP.is_set() and not in_gms_auth and cur_screen not in active_screens:
         add_log(f"[*] Mở màn hình đăng nhập cho {email}...", serial)
@@ -986,8 +1141,11 @@ def do_login(serial: str, email: str, password: str, secret: str):
     wait_msg_screen = ""
     email_done = False
     pw_done = False
+    try_another_attempts = 0
+    totp_choose_attempts = 0
     totp_choose_done = False
-    totp_done = False
+    totp_attempts = 0
+    last_totp_code = ""
     unknown_after_submit = 0
 
     step = 0
@@ -999,27 +1157,39 @@ def do_login(serial: str, email: str, password: str, secret: str):
             return False
 
         if has_google_account(serial, email):
+            time.sleep(1.2)
+            tap_any_text(serial, ("ACCEPT", "MORE", "Chấp nhận", "Xem thêm"), exact=True)
+            time.sleep(0.8)
+            tap_any_text(serial, ("ACCEPT", "Chấp nhận"), exact=True)
             with BUSY_LOCK:
                 MANUAL_HOLD_SERIALS.pop(serial, None)
             add_log(f"[OK] Đăng nhập thành công: {email}", serial)
             return True
 
         nodes = dump_ui_nodes(serial)
-        screen, joined, edit_pt, next_pt = _detect_login_screen(nodes, email)
+        screen, joined, edit_pt, next_pt = _detect_login_screen(
+            nodes,
+            email,
+            has_secret=has_secret,
+            totp_chosen=totp_choose_done,
+            try_another_left=(try_another_attempts < 3 and not totp_choose_done and totp_attempts == 0),
+        )
         if screen != last_screen and screen not in ("UNKNOWN", "CHECKING_INFO"):
             screen_vi = {
                 "SIGN_IN_BTN": "Nút Đăng nhập",
                 "EMAIL_INPUT": "Nhập Email",
                 "PASSWORD_INPUT": "Nhập Mật khẩu",
-                "TOTP_CHOOSE": "Chọn phương thức 2FA",
-                "TOTP_INPUT": "Nhập mã Authenticator",
+                "TRY_ANOTHER_WAY": "Chuyển sang phương thức 2FA Authenticator",
+                "TOTP_CHOOSE": "Chọn Google Authenticator",
+                "TOTP_INPUT": "Nhập mã 2FA Authenticator",
+                "PASSKEY_UPSELL": "Bỏ qua gợi ý tạo Passkey",
                 "CONSENT": "Đồng ý điều khoản",
                 "MANUAL_VERIFY": "Cần xác minh thủ công",
                 "RECAPTCHA": "Cần vượt Captcha",
                 "PROMPT_WAIT": "Chờ xác nhận điện thoại",
                 "WRONG_PASSWORD": "Sai mật khẩu",
             }.get(screen, screen)
-            add_log(f"→ Bước: {screen_vi}", serial)
+            add_log(f"[*] Bước: {screen_vi}", serial)
             last_screen = screen
 
         # Sai mật khẩu => báo lỗi rõ và thoát ngay để không kẹt hàng đợi
@@ -1027,10 +1197,39 @@ def do_login(serial: str, email: str, password: str, secret: str):
             add_log("[X] Sai mật khẩu — dừng tài khoản này (giữ nguyên màn hình để bạn sửa nếu cần).", serial)
             return False
 
-        # Vướng xác minh / captcha / prompt => hạn chế tối đa uiautomator dump để KHÔNG làm văng/đơ WebView xác minh mail!
+        # Gợi ý tạo Passkey ("Sign in with ease" / "Để sau" / "Not now") => tự bấm bỏ qua
+        if screen == "PASSKEY_UPSELL":
+            step += 1
+            skip_btns = ("Not now", "Để sau", "Lúc khác", "Skip", "Bỏ qua", "Cancel", "Hủy")
+            if not tap_any_text(serial, skip_btns, nodes=nodes):
+                _scroll_auth_down(serial)
+                time.sleep(1.0)
+                tap_any_text(serial, skip_btns)
+            time.sleep(2.2)
+            continue
+
+        # Có 2FA secret nhưng Google mở Passkey / Prompt trước => tự bấm "Try another way" / "Thử cách khác"
+        if screen == "TRY_ANOTHER_WAY":
+            step += 1
+            try_another_attempts += 1
+            another_btns = (
+                "Try another way", "Thử cách khác", "More ways to sign in",
+                "Các cách đăng nhập khác", "Use another way", "Dùng cách khác",
+            )
+            clicked = tap_any_text(serial, another_btns, nodes=nodes)
+            if not clicked:
+                _scroll_auth_down(serial)
+                time.sleep(1.0)
+                clicked = tap_any_text(serial, another_btns)
+            if clicked:
+                add_log("[*] Đã bấm 'Thử cách khác' để mở Google Authenticator...", serial)
+            time.sleep(2.4)
+            continue
+
+        # Vướng xác minh / captcha / prompt (không có TOTP) => hạn chế uiautomator dump để không văng WebView
         if screen in ("MANUAL_VERIFY", "RECAPTCHA", "PROMPT_WAIT"):
             if wait_msg_screen != screen:
-                add_log(f"[!] Đang ở bước {screen_vi} — giữ yên màn hình chờ bạn xác nhận (không quét dồn dập tránh văng)...", serial)
+                add_log(f"[!] Đang ở bước {screen_vi} — giữ yên màn hình chờ bạn xác nhận...", serial)
                 wait_msg_screen = screen
             for _ in range(4):
                 if AUTO_FLOW_STOP.is_set():
@@ -1084,13 +1283,12 @@ def do_login(serial: str, email: str, password: str, secret: str):
                 else:
                     run_adb("shell", "input", "keyevent", "66", serial=serial)
                 email_done = True
-                add_log(f"Đã nhập email: {email}", serial)
+                add_log(f"[*] Đã nhập email: {email}", serial)
                 time.sleep(3.0)
             else:
-                # Đợi thêm 1 nhịp phòng trang tải chậm; nếu vẫn kẹt ở Email thì báo và chờ kiểm tra
                 time.sleep(2.5)
                 nodes2 = dump_ui_nodes(serial)
-                scr2, _, _, _ = _detect_login_screen(nodes2, email)
+                scr2, _, _, _ = _detect_login_screen(nodes2, email, has_secret=has_secret)
                 if scr2 == "EMAIL_INPUT":
                     add_log("[!] Chưa qua được bước Email (kiểm tra lại tài khoản/captcha) — đang chờ...", serial)
                     email_done = False
@@ -1101,20 +1299,20 @@ def do_login(serial: str, email: str, password: str, secret: str):
             if not pw_done:
                 step += 1
                 run_adb("shell", "input", "tap", str(edit_pt[0]), str(edit_pt[1]), serial=serial)
-                time.sleep(0.6)
+                time.sleep(0.9)
                 _adb_type_text(serial, password)
-                time.sleep(0.5)
+                time.sleep(0.6)
                 if next_pt:
                     run_adb("shell", "input", "tap", str(next_pt[0]), str(next_pt[1]), serial=serial)
                 else:
                     run_adb("shell", "input", "keyevent", "66", serial=serial)
                 pw_done = True
-                add_log("Đã nhập mật khẩu → chờ xác thực...", serial)
+                add_log("[*] Đã nhập mật khẩu → chờ xác thực...", serial)
                 time.sleep(3.5)
             else:
                 time.sleep(2.5)
                 nodes2 = dump_ui_nodes(serial)
-                scr2, _, _, _ = _detect_login_screen(nodes2, email)
+                scr2, _, _, _ = _detect_login_screen(nodes2, email, has_secret=has_secret)
                 if scr2 == "WRONG_PASSWORD":
                     add_log("[X] Sai mật khẩu — dừng tài khoản này.", serial)
                     return False
@@ -1124,11 +1322,20 @@ def do_login(serial: str, email: str, password: str, secret: str):
             continue
 
         if screen == "TOTP_CHOOSE":
-            if secret and not totp_choose_done:
+            if has_secret and totp_choose_attempts < 3:
                 step += 1
-                tap_text(serial, "Google Authenticator")
-                totp_choose_done = True
-                time.sleep(2.5)
+                totp_choose_attempts += 1
+                clicked = tap_any_text(serial, ("google authenticator", "authenticator"), nodes=nodes)
+                if not clicked:
+                    _scroll_auth_down(serial)
+                    time.sleep(1.1)
+                    clicked = tap_any_text(serial, ("google authenticator", "authenticator"))
+                if clicked:
+                    totp_choose_done = True
+                    add_log("[*] Đã chọn phương thức Google Authenticator...", serial)
+                    time.sleep(2.5)
+                else:
+                    time.sleep(2.0)
             else:
                 if wait_msg_screen != "TOTP_CHOOSE":
                     add_log("[!] Cần chọn phương thức 2FA thủ công — giữ yên chờ bạn chọn trên giả lập...", serial)
@@ -1137,10 +1344,15 @@ def do_login(serial: str, email: str, password: str, secret: str):
             continue
 
         if screen == "TOTP_INPUT":
-            if secret and not totp_done:
+            cur_code, _ = generate_totp(secret) if has_secret else ("", 0)
+            if has_secret and totp_attempts < 2 and cur_code != last_totp_code:
                 step += 1
-                fill_totp(serial, secret)
-                totp_done = True
+                if fill_totp(serial, secret, nodes=nodes):
+                    totp_attempts += 1
+                    last_totp_code, _ = generate_totp(secret)
+                time.sleep(3.2)
+            elif has_secret and totp_attempts == 1:
+                # Chờ nhịp mã 30s mới nếu lần đầu chưa sang trang (ví dụ bàn phím che hoặc đổi mã đúng giây cuối)
                 time.sleep(3.0)
             else:
                 if wait_msg_screen != "TOTP_INPUT":
@@ -1151,10 +1363,11 @@ def do_login(serial: str, email: str, password: str, secret: str):
 
         if screen == "CONSENT":
             step += 1
-            for btn in ("I agree", "Tôi đồng ý", "MORE", "ACCEPT"):
-                if tap_text(serial, btn, exact=True):
-                    time.sleep(2.5)
-                    break
+            if not tap_any_text(serial, ("I agree", "Tôi đồng ý", "MORE", "ACCEPT"), exact=True, nodes=nodes):
+                _scroll_auth_down(serial)
+                time.sleep(1.0)
+                tap_any_text(serial, ("I agree", "Tôi đồng ý", "MORE", "ACCEPT"), exact=True)
+            time.sleep(2.5)
             continue
 
         step += 1
@@ -1243,38 +1456,61 @@ def allocate_emulator_for_email(email: str):
 
 
 def _format_pro_trial_line(line: str, scan_only: bool):
-    """Chuyển đổi và lọc gọn output tiếng Trung của pro_trials.py sang tiếng Việt súc tích."""
+    """Chuyển đổi và lọc gọn output của pro_trials.py sang tiếng Việt có bước [1/3]..[3/3] rõ ràng."""
     s = line.strip()
     if not s:
         return None
     if "frida-server" in s and "已监听" in s:
         m = re.search(r"已监听\s*(\d+)", s)
         port_txt = f" (cổng {m.group(1)})" if m else ""
-        return f"[*] Kết nối Frida thành công{port_txt} — đang kiểm tra gói ưu đãi..."
+        return f"[*] Kết nối Frida thành công{port_txt}"
     if "下载 https://" in s:
         return "[*] Đang tải frida-server lần đầu cho máy..."
+    if s.startswith("[1/3]") and "SKU" in s:
+        m = re.search(r"(\d+)", s[5:])
+        cnt = m.group(1) if m else "các"
+        return f"[1/3] Đang truy vấn {cnt} mã gói SKU trên CH Play..."
+    if "返回 " in s and "offer" in s:
+        m = re.search(r"返回\s*(\d+)", s)
+        if m:
+            return f"[*] CH Play phản hồi {m.group(1)} ưu đãi khả dụng."
+    if "查询失败" in s:
+        err = s.split("：", 1)[-1].strip()
+        return f"[X] Lỗi truy vấn gói SKU ({err}) — kiểm tra mạng hoặc bấm [✕ Dọn Frida]."
+    if s.startswith("[2/3]"):
+        return "[2/3] Danh sách gói dùng thử US$0.00 (sắp xếp ngắn → dài):"
+    if re.match(r"^\d+\s+g1\.", s):
+        parts = s.split()
+        if len(parts) >= 4:
+            dur = " ".join(parts[3:]).replace("个月", " tháng").replace("(1 年)", "(1 năm)").strip()
+            return f"  • #{parts[0]:<2} {parts[1]:<28} → {dur}"
     if "共 " in s and "份" in s and "最长" in s:
         m = re.search(r"共\s*(\d+)\s*份，最长\s*([^，]+)", s)
         if m:
             cnt = m.group(1)
-            dur = m.group(2).replace("个月", " tháng").replace("(1 年)", " (1 năm)").strip()
-            return f"[OK] Tìm thấy {cnt} gói dùng thử (dài nhất: {dur})"
-    if scan_only and re.match(r"^\d+\s+g1\.", s):
-        parts = s.split()
-        if len(parts) >= 4:
-            dur = " ".join(parts[3:]).replace("个月", " tháng").replace("(1 年)", "")
-            return f"   • #{parts[0]} {parts[1]} → {dur}"
+            dur = re.sub(r"\s+", " ", m.group(2).replace("个月", " tháng").replace("(1 年)", " (1 năm)")).strip()
+            return f"[OK] Tổng cộng {cnt} gói US$0.00 • Thời hạn hiệu lực: ~{dur}"
+    if s.startswith("[3/3]"):
+        m = re.search(r"共\s*(\d+)", s)
+        cnt_txt = f" ({m.group(1)} gói)" if m else ""
+        return f"[3/3] Đang mở bảng thanh toán gộp{cnt_txt}..."
+    if "拉起失败" in s:
+        err = s.split("：", 1)[-1].strip()
+        return f"[X] Không mở được bảng thanh toán ({err}) — bật [Xóa cache G1] hoặc bấm [✕ Dọn Frida]."
     if "收银台已拉起" in s:
-        return "✅ ĐÃ MỞ BẢNG THANH TOÁN (收银台已拉起) — Kiểm tra US$0.00 rồi bấm Đăng ký trên giả lập!"
+        return (
+            "✅ ĐÃ MỞ ĐƠN US$0.00 — Kiểm tra đúng giá $0.00 rồi bấm [Đăng ký] 2 lần!\n"
+            "[!] Giữ mạng ổn định 15s lúc đang xử lý thanh toán để không bị hủy đơn."
+        )
     if "没有查到任何免费试用" in s or "没有可用免费试用" in s:
         return "[!] Tài khoản/khu vực này hiện không có gói dùng thử US$0.00 nào."
     if "Play 商店未启动" in s:
-        return "[X] CH Play chưa khởi động kịp — hãy bấm 🛠 Fix lỗi để chạy lại."
+        return "[X] CH Play chưa khởi động kịp — hãy bấm [▶ BẮT ĐẦU MÁY] lại."
     if "没有可用 Activity" in s:
-        return "[X] Google One chưa mở màn hình chính — hãy bấm 🛠 Fix lỗi để chạy lại."
+        return "[X] Google One chưa mở màn hình chính — hãy bật [Xóa cache G1] hoặc bấm [✕ Dọn Frida] rồi thử lại."
     if s.startswith("[X]") or "运行出错" in s or "Traceback" in s:
         err = s.replace("运行出错：", "").replace("[X]", "").strip()
-        return f"[X] Lỗi khi mở Pop ({err}) — hãy bấm 🛠 Fix lỗi để thử lại."
+        return f"[X] Lỗi mở đơn ({err}) — bấm [✕ Dọn Frida] rồi chạy lại."
     return None
 
 
@@ -1465,6 +1701,315 @@ def clear_device_proxy(serial: str):
     add_log("[OK] Đã xóa cấu hình Proxy (dùng mạng mặc định).", serial)
 
 
+def parse_card_info(raw_card: str):
+    """Phân tích chuỗi thẻ dùng chung: hỗ trợ SoThe|MM/YY|CVC, dán nhiều dòng (SoThe / MMYY / CVC), hoặc cách nhau dấu cách."""
+    s = (raw_card or "").strip()
+    if not s:
+        return None, "Chưa nhập thông tin thẻ Visa"
+    if "|" in s:
+        parts = [p.strip() for p in s.split("|") if p.strip()]
+    elif "\n" in s or "\r" in s:
+        parts = [p.strip() for p in s.splitlines() if p.strip()]
+    else:
+        m_lead = re.match(r"^((?:\d[\s-]*){13,19})\s+(.*)$", s)
+        if m_lead:
+            parts = [m_lead.group(1).strip()] + [p.strip() for p in m_lead.group(2).split() if p.strip()]
+        else:
+            parts = [p.strip() for p in s.split() if p.strip()]
+    if len(parts) < 3:
+        return None, "Định dạng thẻ cần là: SoThe|MM/YY|CVC (hoặc dán 3 dòng: Số thẻ / MMYY / CVC)"
+
+    num = re.sub(r"\D", "", parts[0])
+    if not (13 <= len(num) <= 19):
+        return None, "Số thẻ chưa hợp lệ (cần 13–19 chữ số)"
+
+    mm_raw = yy_raw = cvc = postal = ""
+    p1_digits = re.sub(r"\D", "", parts[1])
+    if "/" in parts[1] or len(p1_digits) in (4, 6):
+        if "/" in parts[1]:
+            sp = parts[1].split("/", 1)
+            mm_raw = re.sub(r"\D", "", sp[0])
+            yy_raw = re.sub(r"\D", "", sp[1])
+        else:
+            mm_raw = p1_digits[:2]
+            yy_raw = p1_digits[2:]
+        cvc = re.sub(r"\D", "", parts[2])
+        postal = parts[3].strip() if len(parts) >= 4 else ""
+    elif len(parts) >= 4:
+        mm_raw = p1_digits
+        yy_raw = re.sub(r"\D", "", parts[2])
+        cvc = re.sub(r"\D", "", parts[3])
+        postal = parts[4].strip() if len(parts) >= 5 else ""
+    else:
+        return None, "Thiếu tháng/năm hết hạn hoặc mã CVC"
+
+    if not mm_raw.isdigit() or not (1 <= int(mm_raw) <= 12):
+        return None, "Tháng hết hạn (MM) phải từ 01 đến 12"
+    if len(yy_raw) < 2 or not yy_raw.isdigit():
+        return None, "Năm hết hạn (YY) chưa hợp lệ"
+    if not (3 <= len(cvc) <= 4):
+        return None, "Mã CVC/CVV cần 3 hoặc 4 chữ số"
+
+    return {
+        "num": num,
+        "mm": mm_raw.zfill(2)[:2],
+        "yy": yy_raw[-2:],
+        "cvc": cvc,
+        "postal": postal,
+        "masked": f"•••• {num[-4:]}",
+    }, ""
+
+
+def _human_type_digits(serial: str, digits: str, chunk_size: int = 4):
+    for i in range(0, len(digits), chunk_size):
+        chunk = digits[i : i + chunk_size]
+        run_adb("shell", "input", "text", chunk, serial=serial, timeout=6)
+        if i + chunk_size < len(digits):
+            time.sleep(random.uniform(0.20, 0.32))
+
+
+def _is_input_node(n) -> bool:
+    cls = n.attrib.get("class") or ""
+    return "EditText" in cls or "AutoCompleteTextView" in cls
+
+
+def _is_on_card_form(nodes) -> bool:
+    card_kws = ("card number", "số thẻ", "expiration date", "mm/yy", "cvc", "cvv", "save card", "lưu thẻ")
+    for n in nodes:
+        txt = ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).lower()
+        if any(k in txt for k in card_kws):
+            return True
+    return False
+
+
+def _is_on_redeem_or_scan(nodes) -> bool:
+    """Phát hiện nếu lỡ bấm nhầm vào màn Đổi mã / Quét mã quà tặng (Redeem code / Scan gift card)."""
+    if _is_on_card_form(nodes):
+        return False
+    bad_kws = (
+        "enter code to redeem", "redeem a gift card", "scan gift card",
+        "nhập mã để đổi", "quét thẻ quà tặng", "quét mã", "đổi mã quà tặng",
+    )
+    joined = " | ".join(
+        ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).strip().lower()
+        for n in nodes
+    )
+    if any(k in joined for k in bad_kws):
+        return True
+    # Trang Redeem code đặc trưng: tiêu đề 'Redeem code' / 'Đổi mã' kèm ô nhập mã & nút 'Redeem' / 'Đổi' mà không có 'Add credit or debit card'
+    if ("redeem" in joined or "đổi mã" in joined) and "credit or debit" not in joined and "tín dụng hoặc thẻ ghi nợ" not in joined:
+        if any(_is_input_node(n) for n in nodes):
+            return True
+    return False
+
+
+def _find_add_card_pt(nodes):
+    add_card_btns = (
+        "add credit or debit card",
+        "thêm thẻ tín dụng hoặc thẻ ghi nợ",
+        "add a credit or debit card",
+        "credit or debit card",
+        "thẻ tín dụng hoặc thẻ ghi nợ",
+    )
+    for n in nodes:
+        for attr in ("text", "content-desc"):
+            t = (n.attrib.get(attr) or "").strip().lower()
+            if not t:
+                continue
+            if any(c in t for c in add_card_btns) and "redeem" not in t and "đổi mã" not in t and "quét" not in t:
+                pt = center_of(n.attrib.get("bounds", ""))
+                if pt:
+                    return pt
+    return None
+
+
+def _open_add_card_form_safely(serial: str):
+    """Mở đúng dòng 'Add credit or debit card' sau khi bảng CH Play ngừng trượt, tự thoát nếu đang kẹt ở màn Quét mã/Đổi mã."""
+    nodes = dump_ui_nodes(serial)
+    if any("download manager" in ((n.attrib.get("text") or "").lower()) for n in nodes):
+        run_adb("shell", "pm enable com.android.providers.downloads >/dev/null 2>&1", serial=serial, timeout=6)
+        tap_any_text(serial, ("Turn on", "Bật", "Cancel", "Hủy"), exact=True, nodes=nodes)
+        time.sleep(1.2)
+        nodes = dump_ui_nodes(serial)
+
+    if _is_on_redeem_or_scan(nodes):
+        add_log("[*] Đang thoát màn Đổi mã / Quét mã để quay về Thêm thẻ...", serial)
+        if not tap_any_text(serial, ("Back", "Quay lại", "Close", "Đóng"), exact=True, nodes=nodes):
+            run_adb("shell", "input", "keyevent", "4", serial=serial, timeout=5)
+        time.sleep(1.6)
+        nodes = dump_ui_nodes(serial)
+
+    if _is_on_card_form(nodes):
+        return nodes
+
+    for attempt in range(2):
+        pt1 = _find_add_card_pt(nodes)
+        if pt1:
+            # Chờ 0.7s kiểm tra lại tọa độ để chắc chắn bảng thanh toán đã trượt xong 100%, không bấm trượt xuống dòng Redeem code!
+            time.sleep(0.7)
+            nodes2 = dump_ui_nodes(serial)
+            if _is_on_card_form(nodes2):
+                return nodes2
+            pt2 = _find_add_card_pt(nodes2) or pt1
+            run_adb("shell", "input", "tap", str(pt2[0]), str(pt2[1]), serial=serial)
+            add_log("[*] Đã chọn 'Add credit or debit card'...", serial)
+            time.sleep(2.4)
+            nodes_after = dump_ui_nodes(serial)
+            if _is_on_redeem_or_scan(nodes_after):
+                add_log("[!] Bảng vừa dịch chuyển trúng dòng Đổi/Quét mã — tự quay lại chọn đúng Thêm thẻ...", serial)
+                run_adb("shell", "input", "keyevent", "4", serial=serial, timeout=5)
+                time.sleep(1.6)
+                nodes = dump_ui_nodes(serial)
+                continue
+            return nodes_after
+
+        if attempt == 0:
+            add_log("[*] Đang mở Phương thức thanh toán CH Play...", serial)
+            run_adb(
+                "shell", "am", "start", "-a", "android.intent.action.VIEW",
+                "-d", "https://play.google.com/store/paymentmethods",
+                "-p", "com.android.vending",
+                serial=serial, timeout=10,
+            )
+            time.sleep(3.0)
+            nodes = dump_ui_nodes(serial)
+            if _is_on_card_form(nodes):
+                return nodes
+    return nodes
+
+
+def _needs_payment_method_on_pop(nodes) -> bool:
+    kws = (
+        "add payment method", "thêm phương thức thanh toán",
+        "add credit or debit card", "thêm thẻ tín dụng hoặc thẻ ghi nợ",
+    )
+    for n in nodes:
+        txt = ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).lower()
+        if any(k in txt for k in kws):
+            return True
+    return _is_on_card_form(nodes)
+
+
+def fill_visa_card(serial: str, raw_card: str, _already_locked: bool = False):
+    card, err = parse_card_info(raw_card)
+    if not card:
+        add_log(f"[!] {err}.", serial)
+        return
+    if not _already_locked and not _try_acquire_device(serial, "Điền Visa"):
+        return
+    try:
+        ensure_connected(serial)
+        masked = card["masked"]
+        set_device_status(serial, f"Đang điền thẻ {masked}...")
+        add_log(f"[*] Bắt đầu điền thẻ Visa dùng chung ({masked}) theo nhịp người thật...", serial)
+
+        nodes = _open_add_card_form_safely(serial)
+        if not _is_on_card_form(nodes):
+            add_log("[!] Chưa mở được form nhập thẻ — hãy mở bảng thanh toán CH Play rồi thử lại.", serial)
+            return
+
+        # Tìm chính xác 3 ô: Card number (AutoCompleteTextView), Expiration date (EditText), CVV (AutoCompleteTextView)
+        # Lưu ý: Ô Card number có icon 'Quét thẻ' (text_input_start_icon ở góc trái x=47..119) & 'Help' ở góc phải -> chấm đúng vùng giữa ô chữ!
+        inputs = [n for n in nodes if _is_input_node(n)]
+        card_node = None
+        for n in inputs:
+            lb = ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).lower()
+            if any(k in lb for k in ("card number", "số thẻ")):
+                card_node = n
+                break
+        if card_node is None and inputs:
+            card_node = inputs[0]
+
+        if card_node is not None:
+            existing_txt = card_node.attrib.get("text") or ""
+            has_old_digits = bool(re.search(r"\d{2,}", existing_txt))
+            if (card_node.attrib.get("focused") or "").lower() != "true" or has_old_digits:
+                pt = center_of(card_node.attrib.get("bounds", ""))
+                if pt:
+                    run_adb("shell", "input", "tap", str(pt[0]), str(pt[1]), serial=serial)
+                    time.sleep(0.45)
+            if has_old_digits:
+                run_adb("shell", "input keycombination 113 29; input keyevent 67", serial=serial, timeout=6)
+                time.sleep(0.3)
+
+        # 1. Gõ 16 số thẻ theo từng cụm 4 số tự nhiên
+        _human_type_digits(serial, card["num"], chunk_size=4)
+        time.sleep(0.55)
+
+        # 2. Ô MM/YY (Expiration date)
+        nodes_exp = dump_ui_nodes(serial)
+        inputs_exp = [n for n in nodes_exp if _is_input_node(n)]
+        exp_node = None
+        for n in inputs_exp:
+            lb = ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).lower()
+            if any(k in lb for k in ("expiration", "month", "mm/yy", "hết hạn", "tháng")):
+                exp_node = n
+                break
+        if exp_node is None and len(inputs_exp) >= 2:
+            exp_node = inputs_exp[1]
+        if exp_node is not None and (exp_node.attrib.get("focused") or "").lower() != "true":
+            pt_exp = center_of(exp_node.attrib.get("bounds", ""))
+            if pt_exp:
+                run_adb("shell", "input", "tap", str(pt_exp[0]), str(pt_exp[1]), serial=serial)
+                time.sleep(0.4)
+
+        _human_type_digits(serial, card["mm"] + card["yy"], chunk_size=2)
+        time.sleep(0.50)
+
+        # 3. Ô CVV / CVC
+        nodes_cvc = dump_ui_nodes(serial)
+        inputs_cvc = [n for n in nodes_cvc if _is_input_node(n)]
+        cvc_node = None
+        for n in inputs_cvc:
+            lb = ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).lower()
+            if any(k in lb for k in ("cvv", "cvc", "security code", "mã bảo mật")):
+                cvc_node = n
+                break
+        if cvc_node is None and len(inputs_cvc) >= 3:
+            cvc_node = inputs_cvc[2]
+        if cvc_node is not None and (cvc_node.attrib.get("focused") or "").lower() != "true":
+            pt_cvc = center_of(cvc_node.attrib.get("bounds", ""))
+            if pt_cvc:
+                run_adb("shell", "input", "tap", str(pt_cvc[0]), str(pt_cvc[1]), serial=serial)
+                time.sleep(0.4)
+
+        _human_type_digits(serial, card["cvc"], chunk_size=4)
+        time.sleep(0.75)
+
+        # 4. Điền Zip / Mã bưu chính nếu thẻ yêu cầu và người dùng có nhập kèm
+        if card["postal"]:
+            nodes_zip = dump_ui_nodes(serial)
+            for n in nodes_zip:
+                if _is_input_node(n):
+                    lb = ((n.attrib.get("text") or "") + " " + (n.attrib.get("content-desc") or "")).lower()
+                    if any(k in lb for k in ("zip", "postal", "bưu chính", "mã bưu")):
+                        pt_zip = center_of(n.attrib.get("bounds", ""))
+                        if pt_zip:
+                            run_adb("shell", "input", "tap", str(pt_zip[0]), str(pt_zip[1]), serial=serial)
+                            time.sleep(0.35)
+                            _adb_type_text(serial, card["postal"])
+                            time.sleep(0.45)
+                        break
+
+        # 5. Tự bấm nút Lưu thẻ / Save card
+        save_btns = ("Save card", "Lưu thẻ", "Save", "Lưu")
+        nodes_end = dump_ui_nodes(serial)
+        saved = tap_any_text(serial, save_btns, exact=True, nodes=nodes_end) or tap_any_text(serial, ("Save card", "Lưu thẻ"), nodes=nodes_end)
+        if not saved:
+            run_adb("shell", "input", "keyevent", "111", serial=serial, timeout=5)
+            time.sleep(0.6)
+            saved = tap_any_text(serial, save_btns, exact=True) or tap_any_text(serial, ("Save card", "Lưu thẻ"))
+
+        set_device_status(serial, f"Đã điền Visa {masked}")
+        if saved:
+            add_log(f"[OK] Đã điền thẻ Visa ({masked}) & bấm Save card — chờ CH Play lưu thẻ!", serial)
+        else:
+            add_log(f"[OK] Đã điền xong số thẻ Visa ({masked}) — bạn kiểm tra nút Save card trên MuMu nhé!", serial)
+    finally:
+        if not _already_locked:
+            _release_device(serial)
+
+
 def quick_check_device(serial: str):
     if not serial:
         return
@@ -1504,7 +2049,8 @@ def reset_new_acc(serial: str):
         for label, pkg in pkgs:
             run_adb("shell", "am", "force-stop", pkg, serial=serial, timeout=8)
             res = run_adb("shell", "pm", "clear", pkg, serial=serial, timeout=12).stdout.strip()
-            add_log(f"[OK] Đã xóa {label} ({res or 'OK'})", serial)
+            suffix = "" if (not res or res == "Success") else f" ({res})"
+            add_log(f"[OK] Đã xóa {label}{suffix}", serial)
         block_google_auto_updates(serial, force=True)
         if has_google_account(serial):
             remove_accounts_flow(serial)
@@ -1641,6 +2187,17 @@ def run_pro_trials_one(
         finally:
             with RUNNING_PROCS_LOCK:
                 RUNNING_PROCS.discard(proc)
+        if opened_pop and not scan_only:
+            time.sleep(2.6)
+            pop_nodes = dump_ui_nodes(serial)
+            if _needs_payment_method_on_pop(pop_nodes) or _is_on_redeem_or_scan(pop_nodes):
+                if SHARED_VISA_CARD:
+                    add_log("[*] Phát hiện tài khoản chưa gắn phương thức thanh toán — tự động điền thẻ dùng chung...", serial)
+                    fill_visa_card(serial, SHARED_VISA_CARD, _already_locked=True)
+                else:
+                    after_open = _open_add_card_form_safely(serial)
+                    if _is_on_card_form(after_open):
+                        add_log("[!] Tài khoản chưa có thẻ — đã mở sẵn form Thêm thẻ (dán thẻ vào [💳 THẺ DÙNG CHUNG] để tự điền 100%).", serial)
     finally:
         if not _already_locked:
             _release_device(serial)
@@ -1672,7 +2229,8 @@ def fix_and_retry_one(serial: str, frida_port: int):
         r1 = run_adb("shell", "pm", "clear", "com.android.vending", serial=serial, timeout=15).stdout.strip()
         run_adb("shell", "am", "force-stop", "com.google.android.apps.subscriptions.red", serial=serial, timeout=10)
         r2 = run_adb("shell", "pm", "clear", "com.google.android.apps.subscriptions.red", serial=serial, timeout=15).stdout.strip()
-        add_log(f"[OK] Đã xóa cache (CH Play: {r1}, Google One: {r2})", serial)
+        block_google_auto_updates(serial, force=True)
+        add_log("[OK] Đã dọn sạch cache CH Play & Google One — đang mở lại đơn $0.00...", serial)
         time.sleep(1.0)
         run_pro_trials_one(serial, frida_port, scan_only=False, _already_locked=True)
     finally:
@@ -1794,6 +2352,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, 404)
 
     def do_POST(self):
+        global MAX_MUMU_TABS, SHARED_VISA_CARD
         p = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", "0") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -1802,6 +2361,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             body = {}
 
+        if "card" in body:
+            SHARED_VISA_CARD = str(body.get("card") or "").strip()
+
+        if p == "/api/sync_visa":
+            self._send_json({"ok": True, "has_card": bool(SHARED_VISA_CARD)})
+            return
+
         serials = body.get("serials") or []
         if not serials and body.get("serial"):
             serials = [body["serial"]]
@@ -1809,7 +2375,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/devices":
             items = list_devices_and_accounts()
-            self._send_json({"items": items})
+            self._send_json({"items": items, "max_tabs": MAX_MUMU_TABS})
+            return
+
+        if p == "/api/set_max_tabs":
+            new_max = max(1, min(int(body.get("max_tabs") or 2), 6))
+            MAX_MUMU_TABS = new_max
+            add_log(f"[*] Đã đặt giới hạn số máy MuMu tối đa = {MAX_MUMU_TABS}.", "Queue")
+            if bool(body.get("prune")):
+                threading.Thread(target=prune_surplus_mumu_tabs, args=(MAX_MUMU_TABS,), daemon=True).start()
+            self._send_json({"ok": True, "max_tabs": MAX_MUMU_TABS})
             return
 
         if p == "/api/totp":
@@ -1826,10 +2401,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/clear_logs":
             ser = (body.get("serial") or "").strip()
+            mode = (body.get("mode") or "").strip()
             with LOGS_LOCK:
-                if ser:
+                if mode == "system":
+                    LOGS.clear()
+                elif ser:
                     DEVICE_LOGS.pop(ser, None)
-                else:
+                elif body.get("all"):
                     LOGS.clear()
                     DEVICE_LOGS.clear()
             self._send_json({"ok": True})
@@ -1904,13 +2482,16 @@ class Handler(BaseHTTPRequestHandler):
 
         indices = body.get("indices") or []
         if p == "/api/create_a12":
-            threading.Thread(target=create_android12_env, daemon=True).start()
+            expand = bool(body.get("expand", False))
+            threading.Thread(target=create_android12_env, kwargs={"expand": expand}, daemon=True).start()
         elif p == "/api/launch_mumu":
             threading.Thread(target=launch_mumu_tabs, args=(serials, indices), daemon=True).start()
         elif p == "/api/shutdown_mumu":
             threading.Thread(target=shutdown_mumu_tabs, args=(serials, indices), daemon=True).start()
         elif p == "/api/rotate_a12":
-            threading.Thread(target=rotate_android12_env, args=(serials,), daemon=True).start()
+            threading.Thread(target=rotate_android12_env, args=(serials, indices), daemon=True).start()
+        elif p == "/api/delete_all_mumu":
+            threading.Thread(target=delete_all_mumu_instances, daemon=True).start()
         elif p == "/api/delete_mumu":
             def _del_mumu():
                 delete_mumu_instances(serials, indices)
@@ -1937,13 +2518,66 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/fill_totp":
             def _totp_i(pair):
                 idx, s = pair
-                secret = (creds[idx][2] if idx < len(creds) else (creds[0][2] if creds else ""))
-                fill_totp(s, secret)
+                pend = PENDING_SERIAL_EMAIL.get(s, "")
+                secret = ""
+                if pend:
+                    for em, _, sec in creds:
+                        if _norm_email(em) == pend and sec:
+                            secret = sec
+                            break
+                if not secret:
+                    secret = (creds[idx][2] if idx < len(creds) else (creds[0][2] if creds else ""))
+                if not secret:
+                    add_log("[!] Không tìm thấy mã secret 2FA trong ô nhập phía trên.", s)
+                    return
+                nodes = dump_ui_nodes(s)
+                another_btns = (
+                    "Try another way", "Thử cách khác", "More ways to sign in",
+                    "Các cách đăng nhập khác", "Use another way", "Dùng cách khác",
+                )
+                for _ in range(3):
+                    scr, _, _, _ = _detect_login_screen(nodes, pend, has_secret=True, try_another_left=True)
+                    if scr != "TRY_ANOTHER_WAY":
+                        break
+                    if not tap_any_text(s, another_btns, nodes=nodes):
+                        _scroll_auth_down(s)
+                        time.sleep(1.0)
+                        tap_any_text(s, another_btns)
+                    add_log("[*] Đã bấm 'Try another way / Thử cách khác'...", s)
+                    time.sleep(2.3)
+                    nodes = dump_ui_nodes(s)
+                scr, _, _, _ = _detect_login_screen(nodes, pend, has_secret=True, try_another_left=False)
+                if scr == "TOTP_CHOOSE":
+                    if not tap_any_text(s, ("google authenticator", "authenticator"), nodes=nodes):
+                        _scroll_auth_down(s)
+                        time.sleep(1.0)
+                        tap_any_text(s, ("google authenticator", "authenticator"))
+                    add_log("[*] Đã chọn Google Authenticator...", s)
+                    time.sleep(2.3)
+                    nodes = dump_ui_nodes(s)
+                fill_totp(s, secret, nodes=nodes)
             run_parallel(_totp_i)
         elif p == "/api/clear_play":
-            run_parallel(lambda pair: (ensure_connected(pair[1]), run_adb("shell", "am", "force-stop", "com.android.vending", serial=pair[1]), add_log("Xóa cache CH Play: " + run_adb("shell", "pm", "clear", "com.android.vending", serial=pair[1]).stdout.strip(), pair[1])))
+            def _clr_play(pair):
+                _, s = pair
+                ensure_connected(s)
+                run_adb("shell", "am", "force-stop", "com.android.vending", serial=s, timeout=8)
+                res = run_adb("shell", "pm", "clear", "com.android.vending", serial=s, timeout=12).stdout.strip()
+                block_google_auto_updates(s, force=True)
+                set_device_status(s, "Đã dọn cache CH Play")
+                suffix = "" if (not res or res == "Success") else f" ({res})"
+                add_log(f"[OK] Đã dọn sạch cache CH Play (giữ nguyên Gmail){suffix}.", s)
+            run_parallel(_clr_play)
         elif p == "/api/clear_one":
-            run_parallel(lambda pair: (ensure_connected(pair[1]), run_adb("shell", "am", "force-stop", "com.google.android.apps.subscriptions.red", serial=pair[1]), add_log("Xóa cache Google One: " + run_adb("shell", "pm", "clear", "com.google.android.apps.subscriptions.red", serial=pair[1]).stdout.strip(), pair[1])))
+            def _clr_one(pair):
+                _, s = pair
+                ensure_connected(s)
+                run_adb("shell", "am", "force-stop", "com.google.android.apps.subscriptions.red", serial=s, timeout=8)
+                res = run_adb("shell", "pm", "clear", "com.google.android.apps.subscriptions.red", serial=s, timeout=12).stdout.strip()
+                set_device_status(s, "Đã dọn cache Google One")
+                suffix = "" if (not res or res == "Success") else f" ({res})"
+                add_log(f"[OK] Đã dọn sạch cache Google One (giữ nguyên Gmail){suffix}.", s)
+            run_parallel(_clr_one)
         elif p == "/api/remove_account":
             def _rm_i(pair):
                 _, s = pair
@@ -2020,6 +2654,9 @@ class Handler(BaseHTTPRequestHandler):
             run_parallel(lambda pair: apply_device_proxy(pair[1], pxy))
         elif p == "/api/clear_proxy":
             run_parallel(lambda pair: clear_device_proxy(pair[1]))
+        elif p == "/api/fill_visa":
+            card_raw = str(body.get("card") or "").strip()
+            run_parallel(lambda pair: fill_visa_card(pair[1], card_raw))
         elif p == "/api/fix_and_retry":
             threading.Thread(target=fix_and_retry_parallel, args=(serials,), daemon=True).start()
         elif p == "/api/create_shortcut":

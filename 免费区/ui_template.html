@@ -107,7 +107,10 @@
     padding: 5px 10px; border-radius: 7px; font-weight: 800; font-size: 12px; letter-spacing: 0.04em; color: #fff;
   }
   .m-badge.m1 { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
-  .m-badge.m2 { background: linear-gradient(135deg, #7c3aed, #6d28d9); }
+  .m-badge.m2, .m-badge.m4, .m-badge.m6 { background: linear-gradient(135deg, #7c3aed, #6d28d9); }
+  .m-badge.m3, .m-badge.m5 { background: linear-gradient(135deg, #059669, #047857); }
+  .ws-card.slot3::before, .ws-card.slot5::before { background: linear-gradient(90deg, #10b981, rgba(16,185,129,0.08)); }
+  .ws-card.slot4::before, .ws-card.slot6::before { background: linear-gradient(90deg, #8b5cf6, rgba(139,92,246,0.08)); }
 
   .dev-ctrl-group {
     display: inline-flex; align-items: center; gap: 4px;
@@ -193,8 +196,8 @@
   button.tint-amber { background: rgba(245,158,11,0.13); color: #fbbf24; border-color: rgba(245,158,11,0.28); }
   button.tint-red { background: rgba(239,68,68,0.13); color: #fca5a5; border-color: rgba(239,68,68,0.28); }
 
-  .btn-grid6 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-  .btn-grid6 button { width: 100%; padding: 8px 6px; font-size: 11.8px; }
+  .btn-grid6 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .btn-grid6 button { width: 100%; padding: 7px 5px; font-size: 11.4px; }
 
   /* LIVE Screen Panel */
   .live-panel {
@@ -208,11 +211,11 @@
   }
   .live-btn.on { background: rgba(16,185,129,0.18); color: #34d399; border-color: rgba(16,185,129,0.42); }
   .screen-wrap {
-    position: relative; flex: 1; min-height: 154px; max-height: 205px;
+    position: relative; flex: 1; min-height: 175px; max-height: 240px;
     background: #02040a; border: 1px solid rgba(148,163,184,0.08); border-radius: 7px;
     overflow: hidden; display: grid; place-items: center; cursor: crosshair; user-select: none;
   }
-  .screen-wrap img { width: 100%; height: 100%; max-height: 200px; object-fit: contain; display: none; }
+  .screen-wrap img { width: 100%; height: 100%; max-height: 235px; object-fit: contain; display: none; }
   .screen-placeholder { font-size: 11px; color: #475569; text-align: center; padding: 10px; line-height: 1.4; }
   .tap-dot {
     position: absolute; width: 14px; height: 14px; border-radius: 50%;
@@ -225,11 +228,11 @@
 
   /* Status & Per-Machine Terminal */
   .status-bar {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    background: rgba(6,10,20,0.65); border: 1px solid rgba(148,163,184,0.1);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    background: rgba(6,10,20,0.72); border: 1px solid rgba(148,163,184,0.12);
     border-radius: 8px; padding: 5px 9px;
   }
-  .status-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .status-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
   .st-dot { width: 7px; height: 7px; border-radius: 50%; background: #60a5fa; flex-shrink: 0; }
   .st-dot.ok { background: #10b981; box-shadow: 0 0 8px #10b981; }
   .st-dot.warn { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; animation: pulse 1.4s infinite; }
@@ -242,16 +245,93 @@
   .status-txt.err { color: #f87171; }
   .status-txt.off { color: #64748b; }
 
-  .terminal {
-    height: 225px; background: #04070e; border: 1px solid var(--border); border-radius: 9px;
-    padding: 9px 11px; overflow: auto; font-family: var(--mono); font-size: 11.6px; line-height: 1.5;
+  .log-tabs {
+    display: inline-flex; align-items: center; background: #04070f;
+    border: 1px solid var(--border); border-radius: 6px; padding: 2px; gap: 2px;
   }
-  .log-line { white-space: pre-wrap; word-break: break-word; color: #cbd5e1; padding: 0.5px 0; }
-  .log-ok { color: #34d399; }
-  .log-err { color: #f87171; }
-  .log-warn { color: #fbbf24; }
-  .log-info { color: #60a5fa; }
-  .log-ts { color: #475569; margin-right: 5px; }
+  .log-tab {
+    padding: 2px 7px; font-size: 10.6px; font-weight: 600; border-radius: 4px;
+    background: transparent; color: #64748b; border: none; cursor: pointer;
+  }
+  .log-tab:hover { color: #cbd5e1; filter: none; }
+  .log-tab.active { background: rgba(59,130,246,0.22); color: #93c5fd; }
+  .log-cnt {
+    font-family: var(--mono); font-size: 10.5px; color: #64748b;
+    padding: 0 4px; user-select: none;
+  }
+
+  .terminal {
+    height: 235px; background: #03060d; border: 1px solid rgba(148,163,184,0.14); border-radius: 9px;
+    padding: 8px 10px; overflow-y: auto; font-family: var(--mono); font-size: 11.5px; line-height: 1.52;
+    scroll-behavior: auto;
+  }
+  .log-empty {
+    height: 100%; display: grid; place-items: center; text-align: center;
+    color: #475569; font-size: 11.5px; padding: 12px;
+  }
+  .log-line {
+    display: flex; align-items: baseline; gap: 6px;
+    padding: 1.5px 4px; border-radius: 4px; color: #cbd5e1; word-break: break-word;
+  }
+  .log-line:hover { background: rgba(148,163,184,0.05); }
+  .log-ts { color: #475569; font-size: 10.7px; flex-shrink: 0; user-select: text; }
+  .log-msg { flex: 1; min-width: 0; white-space: pre-wrap; }
+  .l-tag {
+    display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px;
+    font-weight: 800; letter-spacing: 0.02em; flex-shrink: 0; line-height: 1.55;
+  }
+  .l-tag.ok { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.3); }
+  .l-tag.err { background: rgba(239,68,68,0.16); color: #f87171; border: 1px solid rgba(239,68,68,0.32); }
+  .l-tag.warn { background: rgba(245,158,11,0.16); color: #fbbf24; border: 1px solid rgba(245,158,11,0.3); }
+  .l-tag.step { background: rgba(59,130,246,0.18); color: #93c5fd; border: 1px solid rgba(59,130,246,0.32); }
+  .l-tag.sys { background: rgba(139,92,246,0.18); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.32); }
+
+  .log-ok .log-msg { color: #6ee7b7; }
+  .log-err .log-msg { color: #fca5a5; }
+  .log-warn .log-msg { color: #fcd34d; }
+  .log-info .log-msg { color: #bfdbfe; }
+
+  .log-hero {
+    margin: 4px 0; padding: 6px 9px; border-radius: 7px;
+    background: linear-gradient(90deg, rgba(16,185,129,0.18), rgba(16,185,129,0.04));
+    border: 1px solid rgba(16,185,129,0.4); border-left: 3px solid #10b981;
+    color: #ecfdf5; font-weight: 700; display: flex; align-items: baseline; gap: 6px;
+  }
+  .log-sec {
+    margin: 4px 0 2px; padding: 3px 8px; border-radius: 5px;
+    background: rgba(59,130,246,0.1); border-left: 2.5px solid #3b82f6;
+    color: #93c5fd; font-weight: 700; font-size: 11.2px; display: flex; align-items: baseline; gap: 6px;
+  }
+  .log-sku {
+    display: flex; align-items: baseline; gap: 7px; padding: 1.5px 8px 1.5px 20px;
+    border-left: 2px solid rgba(56,189,248,0.28); margin-left: 6px; font-size: 11.2px;
+  }
+  .sku-idx { color: #38bdf8; font-weight: 700; min-width: 24px; }
+  .sku-id { color: #e2e8f0; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sku-dur { color: #34d399; font-weight: 700; flex-shrink: 0; }
+
+  .queue-ticker {
+    grid-column: 1 / -1; display: none; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(5,8,17,0.8); border: 1px solid rgba(139,92,246,0.25); border-radius: 7px;
+    padding: 4px 10px; font-family: var(--mono); font-size: 11.3px; color: #cbd5e1;
+  }
+  .queue-ticker.show { display: flex; }
+
+  .visa-strip {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    background: rgba(5,8,17,0.72); border: 1px solid rgba(56,189,248,0.22); border-radius: 9px;
+    padding: 6px 10px;
+  }
+  .visa-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px;
+    font-size: 11px; font-weight: 800; background: rgba(56,189,248,0.14); color: #38bdf8;
+    border: 1px solid rgba(56,189,248,0.28); white-space: nowrap;
+  }
+  .visa-input {
+    flex: 1; min-width: 220px; background: #03060d; color: #f8fafc; border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; font-size: 12px; font-family: var(--mono); outline: none;
+  }
+  .visa-input:focus { border-color: #38bdf8; }
 
   .totp-box {
     display: inline-flex; align-items: center; gap: 6px; background: #050811;
@@ -304,9 +384,16 @@
       </div>
     </div>
     <div class="row">
-      <span class="pill"><span class="dot-on"></span> Đang bật: <b id="statOnline">0</b>/2</span>
+      <span class="pill"><span class="dot-on"></span> Đang bật: <b id="statOnline">0</b>/<b id="statMax">2</b></span>
+      <span class="pill" style="padding:3px 6px;gap:5px;">
+        Khung máy:
+        <button class="xs ghost" onclick="changeMaxTabs(-1)" title="Giảm bớt khung máy">−</button>
+        <b id="slotCountLabel" style="min-width:14px;text-align:center;">2</b>
+        <button class="xs ghost" onclick="changeMaxTabs(1)" title="Mở thêm khung máy">＋</button>
+      </span>
       <span class="pill">Hàng chờ: <b id="statCreds">0</b></span>
-      <button class="sm purple" onclick="createAndroid12()">＋ Tạo máy A12</button>
+      <button class="sm purple" onclick="createAndroid12(true)">＋ Thêm Máy A12</button>
+      <button class="sm tint-red" onclick="deleteAllMachines()">🗑 Xóa hết máy</button>
       <button class="sm ghost" onclick="pinDesktop()">Ghim Desktop</button>
       <button class="sm ghost" onclick="refreshDevices()">↻ Làm mới</button>
     </div>
@@ -326,6 +413,20 @@
         <span id="totpRem" style="font-size:11px;color:var(--muted);font-family:var(--mono);">2FA</span>
       </div>
       <button class="red sm" onclick="stopAutoFlow()">Dừng</button>
+    </div>
+    <div class="visa-strip">
+      <span class="visa-badge">💳 THẺ DÙNG CHUNG</span>
+      <input type="password" id="sharedVisa" class="visa-input" oninput="saveSharedVisa()" autocomplete="off" placeholder="Dán 1 thẻ dùng cho tất cả máy: SoThe|MM/YY|CVC (hoặc SoThe|MM|YY|CVC|ZipCode) — tự giữ lại không xóa">
+      <button class="xs ghost" id="btnVisaMask" onclick="toggleVisaMask()" title="Hiện / Ẩn số thẻ">👁 Hiện</button>
+      <button class="xs ghost" onclick="clearSharedVisa()" title="Xóa thẻ đã nhập">✕</button>
+      <button class="xs tint-amber" onclick="fillVisaAllSlots()" title="Điền thẻ Visa dùng chung vào tất cả máy đang gắn">💳 Điền tất cả máy</button>
+    </div>
+    <div class="queue-ticker" id="queueTicker">
+      <div style="display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden;">
+        <span class="l-tag sys">HỆ THỐNG</span>
+        <span id="queueTickerTxt" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></span>
+      </div>
+      <button class="xs ghost" onclick="clearSystemLogs()" style="padding:2px 6px;font-size:10px;">Ẩn / Xóa</button>
     </div>
   </section>
 
@@ -361,15 +462,19 @@
 
 <div id="toast" class="toast"></div>
 <script>
-const SLOTS = [1, 2];
+let SLOTS = [1, 2];
 const state = {
   devices: [],
-  slotSerial: {1: '', 2: ''},
-  liveOn: {1: true, 2: true},
-  liveBusy: {1: false, 2: false},
+  maxTabs: 2,
+  slotSerial: {},
+  liveOn: {},
+  liveBusy: {},
   zoomSlot: 0,
   devLogs: {},
   sysLogs: [],
+  logMode: {},
+  lastLogSig: {},
+  lastTickerLine: '',
   lastFinId: 0
 };
 let toastTimer = null;
@@ -395,10 +500,8 @@ function escHtml(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
-function buildWorkstations() {
-  const grid = document.getElementById('dualGrid');
-  grid.innerHTML = SLOTS.map(slot => `
-    <section class="ws-card slot${slot}" id="ws${slot}">
+function slotCardHtml(slot) {
+  return `
       <div class="ws-head">
         <div class="row" style="gap:6px;">
           <span class="m-badge m${slot}">MÁY #${slot}</span>
@@ -406,12 +509,17 @@ function buildWorkstations() {
             <select class="dev-select" id="sel${slot}" onchange="onSelectSlot(${slot})">
               <option value="">-- Chưa gắn máy --</option>
             </select>
-            <button class="xs ghost" onclick="powerSlot(${slot}, true)" title="Khởi động máy này">Bật</button>
-            <button class="xs ghost" onclick="powerSlot(${slot}, false)" title="Tắt máy này">Tắt</button>
-            <button class="xs tint-red" onclick="deleteSlot(${slot})" title="Xóa vĩnh viễn máy ảo này">Xóa</button>
+            <button class="xs purple" id="btnAddSlot${slot}" onclick="createAndroid12(false)" title="Tạo máy Android 12 mới gắn vào khung này" style="display:none;">＋ Tạo máy</button>
+            <button class="xs ghost" id="btnOn${slot}" onclick="powerSlot(${slot}, true)" title="Khởi động máy này">Bật</button>
+            <button class="xs ghost" id="btnOff${slot}" onclick="powerSlot(${slot}, false)" title="Tắt máy này">Tắt</button>
+            <button class="xs tint-amber" id="btnRot${slot}" onclick="rotateSlot(${slot})" title="Xóa máy cũ này & tạo lại máy A12 sạch mới">↻ Đổi mới</button>
+            <button class="xs red" id="btnDel${slot}" onclick="deleteSlot(${slot})" title="Xóa vĩnh viễn máy ảo này">🗑 Xóa máy</button>
           </div>
         </div>
-        <span class="root-tag off" id="rootTag${slot}">• OFF</span>
+        <div class="row" style="gap:5px;">
+          <span class="root-tag off" id="rootTag${slot}">• OFF</span>
+          <button class="xs ghost" id="btnRemovePanel${slot}" onclick="removeEmptyPanel(${slot})" title="Đóng bớt khung máy trống này" style="display:none;">✕</button>
+        </div>
       </div>
 
       <div class="ws-meta">
@@ -440,7 +548,11 @@ function buildWorkstations() {
                 <span>Xóa cache G1</span>
               </label>
             </div>
-            <button class="xs tint-blue" onclick="loginFirstCredOnSlot(${slot})" title="Lấy dòng Gmail đầu tiên trên thanh trên đăng nhập vào máy này">Login dòng 1</button>
+            <div class="row" style="gap:4px;">
+              <button class="xs tint-blue" onclick="loginFirstCredOnSlot(${slot})" title="Lấy dòng Gmail đầu tiên trên thanh trên đăng nhập vào máy này">Login dòng 1</button>
+              <button class="xs tint-green" onclick="fillTotpOnSlot(${slot})" title="Tự chọn Authenticator & điền mã 2FA cho máy này">🔑 2FA</button>
+              <button class="xs tint-amber" onclick="fillVisaOnSlot(${slot})" title="Tự mở form thẻ CH Play (nếu chưa mở), gõ thẻ dùng chung theo nhịp người thật & bấm Lưu">💳 Điền Visa</button>
+            </div>
           </div>
 
           <button class="start-hero" onclick="startMachine(${slot}, false)">
@@ -449,11 +561,14 @@ function buildWorkstations() {
 
           <div class="btn-grid6">
             <button class="tint-green" onclick="slotAction(${slot}, '/api/quick_check', 'Đang check nhanh...')">⚡ Check nhanh</button>
-            <button class="tint-blue" onclick="slotAction(${slot}, '/api/new_acc', 'Đang dọn Acc mới (5s)...')">↻ Acc mới</button>
+            <button class="tint-blue" onclick="slotAction(${slot}, '/api/new_acc', 'Đang dọn Acc mới (5s)...')" title="Xóa dữ liệu 4 app + gỡ Gmail cũ + mở màn hình thêm Gmail mới">↻ Acc mới</button>
             <button class="ghost" onclick="slotAction(${slot}, '/api/open_play_store', 'Mở Play Store...')">▶ Play Store</button>
             <button class="ghost" onclick="startMachine(${slot}, true)">⌕ Quét gói</button>
             <button class="tint-amber" onclick="slotAction(${slot}, '/api/monitor_order', 'Bắt đầu theo dõi 120s...')">◉ Theo dõi</button>
             <button class="tint-red" onclick="slotAction(${slot}, '/api/cleanup_frida', 'Đang làm mới Frida...')">✕ Dọn Frida</button>
+            <button class="ghost" onclick="slotAction(${slot}, '/api/clear_play', 'Đang dọn cache CH Play...')" title="Xóa dữ liệu & cache CH Play, khóa lại tự cập nhật (giữ nguyên Gmail đang đăng nhập)">🧹 Dọn CH Play</button>
+            <button class="ghost" onclick="slotAction(${slot}, '/api/clear_one', 'Đang dọn cache Google One...')" title="Xóa dữ liệu & cache Google One (giữ nguyên Gmail đang đăng nhập)">🧹 Dọn Cache G1</button>
+            <button class="tint-amber" onclick="slotAction(${slot}, '/api/fix_and_retry', 'Đang dọn cả 2 Cache & mở lại đơn $0.00...')" title="Xóa cache cả CH Play + Google One rồi tự chạy mở lại đơn $0.00">🛠 Fix + Mở lại</button>
           </div>
         </div>
 
@@ -466,7 +581,10 @@ function buildWorkstations() {
             </div>
           </div>
           <div class="screen-wrap" id="wrap${slot}">
-            <div class="screen-placeholder" id="ph${slot}">Máy đang tắt hoặc chưa có hình</div>
+            <div class="screen-placeholder" id="ph${slot}">
+              <div style="margin-bottom:8px;">Chưa gắn máy giả lập</div>
+              <button class="xs purple" onclick="event.stopPropagation();createAndroid12(false)">＋ Tạo Máy A12 Mới</button>
+            </div>
             <img id="img${slot}" draggable="false" alt="screen">
           </div>
           <div class="live-nav">
@@ -482,16 +600,52 @@ function buildWorkstations() {
           <span class="st-dot off" id="stDot${slot}"></span>
           <span class="status-txt off" id="status${slot}">Sẵn sàng</span>
         </div>
-        <div class="row" style="gap:4px;">
+        <div class="row" style="gap:5px;">
+          <span class="log-cnt" id="logCnt${slot}">0 dòng</span>
+          <div class="log-tabs">
+            <button class="log-tab active" id="tabDev${slot}" onclick="setLogMode(${slot}, 'dev')" title="Chỉ hiện nhật ký riêng của máy này">Máy này</button>
+            <button class="log-tab" id="tabSys${slot}" onclick="setLogMode(${slot}, 'sys')" title="Hiện toàn bộ nhật ký Hàng đợi & Hệ thống">Hệ thống</button>
+          </div>
           <button class="xs ghost" onclick="copySlotLogs(${slot})">Copy</button>
           <button class="xs ghost" onclick="clearSlotLogs(${slot})">Xóa log</button>
         </div>
       </div>
       <div class="terminal" id="term${slot}"></div>
-    </section>
-  `).join('');
+  `;
+}
 
-  SLOTS.forEach(s => bindTouchSurface(document.getElementById('wrap' + s), document.getElementById('img' + s), () => state.slotSerial[s], () => refreshFrame(s, true)));
+function ensureSlotCards(count) {
+  const target = Math.max(1, Math.min(6, count || 2));
+  const grid = document.getElementById('dualGrid');
+  while (SLOTS.length < target) {
+    const nextSlot = SLOTS.length + 1;
+    SLOTS.push(nextSlot);
+  }
+  while (SLOTS.length > target) {
+    const rem = SLOTS.pop();
+    const oldEl = document.getElementById('ws' + rem);
+    if (oldEl) oldEl.remove();
+    delete state.slotSerial[rem];
+  }
+  SLOTS.forEach(slot => {
+    if (state.liveOn[slot] === undefined) state.liveOn[slot] = true;
+    if (!document.getElementById('ws' + slot)) {
+      const sec = document.createElement('section');
+      sec.className = `ws-card slot${slot}`;
+      sec.id = `ws${slot}`;
+      sec.innerHTML = slotCardHtml(slot);
+      grid.appendChild(sec);
+      bindTouchSurface(document.getElementById('wrap' + slot), document.getElementById('img' + slot), () => state.slotSerial[slot], () => refreshFrame(slot, true));
+    }
+  });
+  document.getElementById('slotCountLabel').textContent = SLOTS.length;
+  document.getElementById('statMax').textContent = state.maxTabs;
+}
+
+function buildWorkstations() {
+  SLOTS = [];
+  document.getElementById('dualGrid').innerHTML = '';
+  ensureSlotCards(state.maxTabs);
   bindTouchSurface(document.getElementById('zoomWrap'), document.getElementById('zoomImg'), () => state.slotSerial[state.zoomSlot], () => refreshFrame(state.zoomSlot, true));
 }
 function applyStatusTheme(slot, text, isStarted) {
@@ -518,6 +672,13 @@ function updateSlotUI(slot) {
   const rootEl = document.getElementById('rootTag' + slot);
   const gmEl = document.getElementById('gmail' + slot);
   const metaEl = document.getElementById('meta' + slot);
+  const btnAdd = document.getElementById('btnAddSlot' + slot);
+  const btnOn = document.getElementById('btnOn' + slot);
+  const btnOff = document.getElementById('btnOff' + slot);
+  const btnRot = document.getElementById('btnRot' + slot);
+  const btnDel = document.getElementById('btnDel' + slot);
+  const btnRemPanel = document.getElementById('btnRemovePanel' + slot);
+  const phEl = document.getElementById('ph' + slot);
 
   if (!dev) {
     rootEl.textContent = '• TRỐNG';
@@ -525,9 +686,25 @@ function updateSlotUI(slot) {
     gmEl.textContent = 'Chưa gắn máy';
     gmEl.className = 'gmail-val';
     metaEl.textContent = `Frida:${27041 + slot} | Proxy:Mặc định`;
-    applyStatusTheme(slot, 'Chưa gắn máy giả lập', false);
+    document.getElementById('img' + slot).style.display = 'none';
+    phEl.style.display = 'block';
+    phEl.innerHTML = `<div style="margin-bottom:8px;">Khung chưa có máy giả lập</div><button class="xs purple" onclick="event.stopPropagation();createAndroid12(false)">＋ Tạo Máy A12 Mới</button>`;
+    if (btnAdd) btnAdd.style.display = 'inline-flex';
+    if (btnOn) btnOn.style.display = 'none';
+    if (btnOff) btnOff.style.display = 'none';
+    if (btnRot) btnRot.style.display = 'none';
+    if (btnDel) btnDel.style.display = 'none';
+    if (btnRemPanel) btnRemPanel.style.display = SLOTS.length > 1 ? 'inline-flex' : 'none';
+    applyStatusTheme(slot, 'Chưa gắn máy — bấm [＋ Tạo máy] để khởi tạo', false);
     return;
   }
+
+  if (btnAdd) btnAdd.style.display = 'none';
+  if (btnOn) btnOn.style.display = dev.started ? 'none' : 'inline-flex';
+  if (btnOff) btnOff.style.display = dev.started ? 'inline-flex' : 'none';
+  if (btnRot) btnRot.style.display = 'inline-flex';
+  if (btnDel) btnDel.style.display = 'inline-flex';
+  if (btnRemPanel) btnRemPanel.style.display = 'none';
 
   if (dev.started) {
     rootEl.textContent = '• ROOT';
@@ -536,7 +713,8 @@ function updateSlotUI(slot) {
     rootEl.textContent = '• ĐANG TẮT';
     rootEl.className = 'root-tag off';
     document.getElementById('img' + slot).style.display = 'none';
-    document.getElementById('ph' + slot).style.display = 'block';
+    phEl.style.display = 'block';
+    phEl.innerHTML = `<div style="margin-bottom:8px;">Máy ${escHtml(dev.serial)} đang tắt</div><button class="xs green" onclick="event.stopPropagation();powerSlot(${slot}, true)">▶ Bật máy này</button>`;
   }
 
   const accs = dev.accounts || [];
@@ -560,14 +738,31 @@ async function refreshDevices() {
     const d = await api('/api/devices', {});
     const items = d.items || [];
     state.devices = items;
+    if (d.max_tabs) state.maxTabs = d.max_tabs;
+    const neededSlots = Math.max(state.maxTabs, items.length, SLOTS.length || 2);
+    ensureSlotCards(neededSlots);
     document.getElementById('statOnline').textContent = items.filter(x => x.started).length;
+    document.getElementById('statMax').textContent = state.maxTabs;
 
     const validSerials = items.map(x => x.serial);
-    if (!validSerials.includes(state.slotSerial[1])) state.slotSerial[1] = items[0]?.serial || '';
-    if (!validSerials.includes(state.slotSerial[2]) || (state.slotSerial[2] === state.slotSerial[1] && items.length > 1)) {
-      const second = items.find(x => x.serial !== state.slotSerial[1]);
-      state.slotSerial[2] = second ? second.serial : '';
-    }
+    const used = new Set();
+    SLOTS.forEach(slot => {
+      const cur = state.slotSerial[slot];
+      if (cur && validSerials.includes(cur) && !used.has(cur)) {
+        used.add(cur);
+      } else {
+        state.slotSerial[slot] = '';
+      }
+    });
+    SLOTS.forEach(slot => {
+      if (!state.slotSerial[slot]) {
+        const free = items.find(x => !used.has(x.serial));
+        if (free) {
+          state.slotSerial[slot] = free.serial;
+          used.add(free.serial);
+        }
+      }
+    });
 
     SLOTS.forEach(slot => {
       const sel = document.getElementById('sel' + slot);
@@ -601,13 +796,58 @@ async function powerSlot(slot, turnOn) {
   setTimeout(() => { refreshDevices().then(() => refreshFrame(slot, false)); }, turnOn ? 6500 : 2500);
 }
 
+async function rotateSlot(slot) {
+  const dev = getSlotDevice(slot);
+  if (!dev) { createAndroid12(false); return; }
+  if (!confirm(`Xóa máy cũ ${dev.serial} và tự động tạo máy Android 12 mới sạch vào Máy #${slot}?`)) return;
+  showToast(`Đang xóa ${dev.serial} & tạo máy A12 mới...`);
+  await api('/api/rotate_a12', {serials: [dev.serial], indices: dev.index !== '' ? [dev.index] : []});
+  setTimeout(refreshDevices, 12000);
+}
+
 async function deleteSlot(slot) {
   const dev = getSlotDevice(slot);
-  if (!dev) { showToast('Chưa chọn máy cần xóa.'); return; }
+  if (!dev) { showToast('Khung này chưa gắn máy nào để xóa.'); return; }
   if (!confirm(`Xóa vĩnh viễn máy ảo ${dev.serial} (${dev.name || 'Tab ' + dev.index})?`)) return;
-  showToast('Đang xóa ' + dev.serial + '...');
+  showToast('Đang tắt & xóa ' + dev.serial + '...');
+  state.slotSerial[slot] = '';
   await api('/api/delete_mumu', {serials: [dev.serial], indices: dev.index !== '' ? [dev.index] : []});
   setTimeout(refreshDevices, 3500);
+}
+
+async function removeEmptyPanel(slot) {
+  if (SLOTS.length <= 1) return;
+  if (getSlotDevice(slot)) { showToast('Hãy xóa hoặc bỏ gắn máy trước khi đóng khung!'); return; }
+  const nextMax = Math.max(1, SLOTS.length - 1);
+  for (let i = slot; i < SLOTS.length; i++) {
+    state.slotSerial[i] = state.slotSerial[i + 1] || '';
+  }
+  state.maxTabs = Math.max(state.devices.length, nextMax);
+  await api('/api/set_max_tabs', {max_tabs: state.maxTabs});
+  ensureSlotCards(nextMax);
+  refreshDevices();
+}
+
+async function changeMaxTabs(delta) {
+  const target = Math.max(1, Math.min(6, SLOTS.length + delta));
+  if (target < state.devices.length) {
+    showToast(`Đang có ${state.devices.length} máy tồn tại — hãy bấm [🗑 Xóa máy] trước khi thu nhỏ khung!`);
+    return;
+  }
+  state.maxTabs = target;
+  await api('/api/set_max_tabs', {max_tabs: target});
+  ensureSlotCards(target);
+  refreshDevices();
+  showToast(`Đã chỉnh giao diện thành ${target} khung máy (tối đa ${target} MuMu)`);
+}
+
+async function deleteAllMachines() {
+  if (!state.devices.length) { showToast('Hiện không có máy MuMu nào để xóa.'); return; }
+  if (!confirm(`Tắt và XÓA VĨNH VIỄN toàn bộ ${state.devices.length} máy giả lập MuMu hiện có?`)) return;
+  showToast('Đang tắt & xóa toàn bộ máy MuMu...');
+  SLOTS.forEach(s => { state.slotSerial[s] = ''; });
+  await api('/api/delete_all_mumu', {});
+  setTimeout(refreshDevices, 4500);
 }
 
 async function loginFirstCredOnSlot(slot) {
@@ -619,13 +859,93 @@ async function loginFirstCredOnSlot(slot) {
   await api('/api/login', {serials: [ser], creds});
 }
 
+async function fillTotpOnSlot(slot) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Máy #' + slot + ' chưa chọn cổng giả lập!'); return; }
+  const creds = document.getElementById('creds').value.trim();
+  if (!creds) { showToast('Hãy để dòng email|matkhau|2fa trong ô nhập phía trên!'); return; }
+  showToast(`Đang chọn Authenticator & điền mã 2FA cho Máy #${slot}...`);
+  await api('/api/fill_totp', {serials: [ser], creds});
+  setTimeout(() => refreshFrame(slot, true), 2500);
+}
+
+const VISA_STORAGE_KEY = 'pro_trial_shared_visa_v1';
+let visaSyncTimer = null;
+
+function initSharedVisa() {
+  try {
+    const saved = localStorage.getItem(VISA_STORAGE_KEY) || '';
+    const el = document.getElementById('sharedVisa');
+    if (el) {
+      if (saved) {
+        el.value = saved;
+        api('/api/sync_visa', {card: saved}).catch(() => {});
+      }
+      el.addEventListener('paste', e => {
+        const txt = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+        if (txt.includes('\n') || txt.includes('\r')) {
+          e.preventDefault();
+          el.value = txt.split(/\r?\n/).map(x => x.trim()).filter(Boolean).join('|');
+          saveSharedVisa();
+        }
+      });
+    }
+  } catch (e) {}
+}
+
+function saveSharedVisa() {
+  try {
+    const val = (document.getElementById('sharedVisa')?.value || '').trim();
+    if (val) localStorage.setItem(VISA_STORAGE_KEY, val);
+    else localStorage.removeItem(VISA_STORAGE_KEY);
+    clearTimeout(visaSyncTimer);
+    visaSyncTimer = setTimeout(() => { api('/api/sync_visa', {card: val}).catch(() => {}); }, 250);
+  } catch (e) {}
+}
+
+function toggleVisaMask() {
+  const el = document.getElementById('sharedVisa');
+  const btn = document.getElementById('btnVisaMask');
+  if (!el) return;
+  const isPw = el.type === 'password';
+  el.type = isPw ? 'text' : 'password';
+  if (btn) btn.textContent = isPw ? '🙈 Ẩn' : '👁 Hiện';
+}
+
+function clearSharedVisa() {
+  const el = document.getElementById('sharedVisa');
+  if (el) el.value = '';
+  saveSharedVisa();
+  showToast('Đã xóa thẻ dùng chung khỏi trình duyệt');
+}
+
+async function fillVisaOnSlot(slot) {
+  const ser = state.slotSerial[slot];
+  if (!ser) { showToast('Máy #' + slot + ' chưa chọn cổng giả lập!'); return; }
+  const card = (document.getElementById('sharedVisa')?.value || '').trim();
+  if (!card) { showToast('Hãy nhập thẻ vào ô [💳 THẺ DÙNG CHUNG] phía trên trước!'); return; }
+  showToast(`Đang điền thẻ dùng chung vào Máy #${slot}...`);
+  await api('/api/fill_visa', {serials: [ser], card});
+  setTimeout(() => refreshFrame(slot, true), 4500);
+}
+
+async function fillVisaAllSlots() {
+  const card = (document.getElementById('sharedVisa')?.value || '').trim();
+  if (!card) { showToast('Hãy nhập thẻ vào ô [💳 THẺ DÙNG CHUNG] phía trên trước!'); return; }
+  const activeSerials = SLOTS.map(s => state.slotSerial[s]).filter(Boolean);
+  if (!activeSerials.length) { showToast('Chưa có máy nào đang gắn trên khung!'); return; }
+  showToast(`Đang điền thẻ dùng chung cho ${activeSerials.length} máy...`);
+  await api('/api/fill_visa', {serials: activeSerials, card});
+}
+
 async function startMachine(slot, scanOnly) {
   const ser = state.slotSerial[slot];
   if (!ser) { showToast('Máy #' + slot + ' chưa chọn cổng giả lập!'); return; }
   const standard_6 = document.getElementById('std6_' + slot).checked;
   const clear_g1 = document.getElementById('clrg1_' + slot).checked;
+  const card = (document.getElementById('sharedVisa')?.value || '').trim();
   showToast(scanOnly ? `Đang quét gói Máy #${slot}...` : `Đang mở đơn $0.00 Máy #${slot}...`);
-  await api('/api/run_trials', {serials: [ser], scan: !!scanOnly, standard_6, clear_g1});
+  await api('/api/run_trials', {serials: [ser], scan: !!scanOnly, standard_6, clear_g1, card});
 }
 
 async function slotAction(slot, path, msg) {
@@ -697,11 +1017,17 @@ function refreshFrame(slot, forceOnce) {
 function bindTouchSurface(wrap, img, getSerialFn, afterInputFn) {
   let downPt = null;
   function toCoords(clientX, clientY) {
-    if (!img.naturalWidth || img.style.display === 'none') return null;
+    if (!img.naturalWidth || !img.naturalHeight || img.style.display === 'none') return null;
     const r = img.getBoundingClientRect();
-    if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) return null;
-    const x = Math.round(((clientX - r.left) / r.width) * img.naturalWidth);
-    const y = Math.round(((clientY - r.top) / r.height) * img.naturalHeight);
+    if (!r.width || !r.height) return null;
+    const scale = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+    const renderW = img.naturalWidth * scale;
+    const renderH = img.naturalHeight * scale;
+    const left = r.left + (r.width - renderW) / 2;
+    const top = r.top + (r.height - renderH) / 2;
+    if (clientX < left || clientX > left + renderW || clientY < top || clientY > top + renderH) return null;
+    const x = Math.round(((clientX - left) / renderW) * img.naturalWidth);
+    const y = Math.round(((clientY - top) / renderH) * img.naturalHeight);
     const wr = wrap.getBoundingClientRect();
     return {x, y, relX: clientX - wr.left, relY: clientY - wr.top};
   }
@@ -811,9 +1137,13 @@ function removeFinishedEmailFromCreds(email) {
   }
 }
 
-async function createAndroid12() {
-  showToast('Đang tạo máy Android 12 mới (giữ tối đa 2 MuMu)...');
-  await api('/api/create_a12', {});
+async function createAndroid12(expand) {
+  if (expand && state.devices.length >= SLOTS.length && SLOTS.length < 6) {
+    state.maxTabs = SLOTS.length + 1;
+    ensureSlotCards(state.maxTabs);
+  }
+  showToast('Đang tạo máy Android 12 mới (ROOT + Google One + Chặn Update)...');
+  await api('/api/create_a12', {expand: !!expand});
   setTimeout(refreshDevices, 10000);
 }
 
@@ -825,8 +1155,10 @@ async function pinDesktop() {
 async function runAutoQueue(withTrials) {
   const creds = document.getElementById('creds').value.trim();
   if (!creds) { showToast('Hãy dán ít nhất 1 dòng email|matkhau|2fa!'); return; }
-  showToast(withTrials ? 'Bắt đầu Tự động 2 Máy (Login → Mở Pop)...' : 'Bắt đầu Tự động Đăng nhập...');
-  await api('/api/auto_emulator_flow', {creds, single: false, workers: 2, run_trials: !!withTrials});
+  const w = Math.max(1, Math.min(state.maxTabs || 2, 6));
+  const card = (document.getElementById('sharedVisa')?.value || '').trim();
+  showToast(withTrials ? `Bắt đầu Tự động ${w} Máy (Login → Mở Pop)...` : 'Bắt đầu Tự động Đăng nhập...');
+  await api('/api/auto_emulator_flow', {creds, single: false, workers: w, run_trials: !!withTrials, card});
   setTimeout(refreshDevices, 4000);
 }
 
@@ -848,40 +1180,172 @@ async function getTotp() {
   }
 }
 
+function setLogMode(slot, mode) {
+  state.logMode[slot] = mode;
+  const bDev = document.getElementById('tabDev' + slot);
+  const bSys = document.getElementById('tabSys' + slot);
+  if (bDev) bDev.classList.toggle('active', mode !== 'sys');
+  if (bSys) bSys.classList.toggle('active', mode === 'sys');
+  state.lastLogSig[slot] = '';
+  renderSlotLogs(slot);
+}
+
+function getSlotLogLines(slot) {
+  const mode = state.logMode[slot] || 'dev';
+  const ser = state.slotSerial[slot];
+  if (mode === 'sys') {
+    return {lines: state.sysLogs.slice(-150), effectiveMode: 'sys'};
+  }
+  if (ser) {
+    return {lines: state.devLogs[ser] || [], effectiveMode: 'dev'};
+  }
+  // Khi chưa gắn máy nào trên toàn hệ thống, chỉ Khung #1 tự hiện tiến trình tạo máy mới để không lặp 2 bảng giống hệt nhau
+  if (slot === 1 && state.devices.length === 0 && state.sysLogs.length > 0) {
+    return {lines: state.sysLogs.slice(-80), effectiveMode: 'auto-sys'};
+  }
+  return {lines: [], effectiveMode: 'empty'};
+}
+
+function formatOneLogLine(ln) {
+  let ts = '';
+  let body = String(ln || '').trimEnd();
+  const mTs = body.match(/^\[(\d\d:\d\d:\d\d)\]\s*(.*)$/);
+  if (mTs) {
+    ts = mTs[1];
+    body = mTs[2];
+  }
+  const tsHtml = ts ? `<span class="log-ts">${escHtml(ts)}</span>` : '';
+
+  let srcBadge = '';
+  const mSrc = body.match(/^\[(127\.0\.0\.1:\d+|emulator-\d+|Queue|Tab\s*\d+)\]\s*(.*)$/i);
+  if (mSrc) {
+    const rawSrc = mSrc[1];
+    const shortSrc = rawSrc.startsWith('127.0.0.1:') ? (':' + rawSrc.split(':')[1]) : rawSrc.toUpperCase();
+    srcBadge = `<span class="l-tag sys">${escHtml(shortSrc)}</span>`;
+    body = mSrc[2];
+  }
+
+  const trimmed = body.trim();
+  if (trimmed.startsWith('✅')) {
+    return `<div class="log-hero">${tsHtml}${srcBadge}<span class="log-msg">${escHtml(trimmed)}</span></div>`;
+  }
+  const mSec = trimmed.match(/^===\s*(.*?)\s*===$/);
+  if (mSec) {
+    return `<div class="log-sec">${tsHtml}${srcBadge}<span>▸ ${escHtml(mSec[1])}</span></div>`;
+  }
+  const mSku = trimmed.match(/^•\s*(#\d+)\s+(\S+)\s*→\s*(.*)$/);
+  if (mSku) {
+    return `<div class="log-sku">${tsHtml}<span class="sku-idx">${escHtml(mSku[1])}</span><span class="sku-id">${escHtml(mSku[2])}</span><span class="sku-dur">→ ${escHtml(mSku[3])}</span></div>`;
+  }
+
+  let cls = 'log-line';
+  let badge = '';
+  let msg = trimmed;
+
+  const mStep = msg.match(/^\[(\d+\/\d+)\]\s*(.*)$/);
+  if (mStep) {
+    cls += ' log-info';
+    badge = `<span class="l-tag step">${escHtml(mStep[1])}</span>`;
+    msg = mStep[2];
+  } else if (msg.startsWith('[OK]')) {
+    cls += ' log-ok';
+    badge = `<span class="l-tag ok">OK</span>`;
+    msg = msg.slice(4).trim();
+  } else if (msg.startsWith('[X]') || msg.startsWith('❌')) {
+    cls += ' log-err';
+    badge = `<span class="l-tag err">LỖI</span>`;
+    msg = msg.replace(/^(\[X\]|❌)\s*/, '');
+  } else if (msg.startsWith('[!]') || msg.startsWith('⚠')) {
+    cls += ' log-warn';
+    badge = `<span class="l-tag warn">CHÚ Ý</span>`;
+    msg = msg.replace(/^(\[!\]|⚠)\s*/, '');
+  } else if (msg.startsWith('[Check nhanh]')) {
+    cls += ' log-info';
+    badge = `<span class="l-tag step">CHECK</span>`;
+    msg = msg.slice(13).trim();
+  } else if (msg.startsWith('[*]')) {
+    cls += ' log-info';
+    msg = '› ' + msg.slice(3).trim();
+  }
+
+  return `<div class="${cls}">${tsHtml}${srcBadge}${badge}<span class="log-msg">${escHtml(msg)}</span></div>`;
+}
+
 function formatLogHtml(lines) {
-  return lines.map(ln => {
-    let cls = 'log-line';
-    if (ln.includes('[OK]') || ln.includes('✅')) cls += ' log-ok';
-    else if (ln.includes('[X]') || ln.includes('❌')) cls += ' log-err';
-    else if (ln.includes('[!]') || ln.includes('⚠')) cls += ' log-warn';
-    else if (ln.includes('[*]') || ln.includes('→') || ln.includes('===')) cls += ' log-info';
-    const m = ln.match(/^(\[\d\d:\d\d:\d\d\])\s*(.*)$/);
-    if (m) return `<div class="${cls}"><span class="log-ts">${escHtml(m[1])}</span>${escHtml(m[2])}</div>`;
-    return `<div class="${cls}">${escHtml(ln)}</div>`;
-  }).join('');
+  return lines.map(formatOneLogLine).join('');
 }
 
 function renderSlotLogs(slot) {
-  const ser = state.slotSerial[slot];
   const el = document.getElementById('term' + slot);
   if (!el) return;
-  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 28;
-  const lines = ser ? (state.devLogs[ser] || []) : state.sysLogs.slice(-80);
-  el.innerHTML = lines.length ? formatLogHtml(lines) : '<div style="color:#475569;">Chưa có nhật ký cho máy này...</div>';
+  const ser = state.slotSerial[slot] || '';
+  const {lines, effectiveMode} = getSlotLogLines(slot);
+  const cntEl = document.getElementById('logCnt' + slot);
+  if (cntEl) cntEl.textContent = `${lines.length} dòng`;
+
+  const sig = `${effectiveMode}|${ser}|${lines.length}|${lines[0] || ''}|${lines[lines.length - 1] || ''}`;
+  if (state.lastLogSig[slot] === sig) return;
+  state.lastLogSig[slot] = sig;
+
+  const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 32;
+  if (lines.length > 0) {
+    el.innerHTML = formatLogHtml(lines);
+  } else if (effectiveMode === 'empty') {
+    el.innerHTML = `<div class="log-empty">Khung Máy #${slot} chưa gắn giả lập.<br><span style="font-size:10.8px;color:#334155;">Bấm tab [Hệ thống] nếu muốn xem nhật ký chung.</span></div>`;
+  } else {
+    el.innerHTML = `<div class="log-empty">Chưa có nhật ký thao tác cho máy này...</div>`;
+  }
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
 function copySlotLogs(slot) {
-  const ser = state.slotSerial[slot];
-  const lines = ser ? (state.devLogs[ser] || []) : state.sysLogs;
-  navigator.clipboard?.writeText(lines.join('\n')).then(() => showToast(`Đã copy log Máy #${slot}`));
+  const {lines} = getSlotLogLines(slot);
+  if (!lines.length) { showToast('Chưa có nhật ký để copy'); return; }
+  navigator.clipboard?.writeText(lines.join('\n')).then(() => showToast(`Đã copy ${lines.length} dòng log Máy #${slot}`));
 }
 
 async function clearSlotLogs(slot) {
-  const ser = state.slotSerial[slot];
-  await api('/api/clear_logs', {serial: ser || ''});
-  if (ser) state.devLogs[ser] = [];
+  const mode = state.logMode[slot] || 'dev';
+  const ser = state.slotSerial[slot] || '';
+  if (mode === 'sys' || (!ser && slot === 1 && state.devices.length === 0)) {
+    await api('/api/clear_logs', {mode: 'system'});
+    state.sysLogs = [];
+    state.lastTickerLine = '';
+    updateQueueTicker();
+  } else if (ser) {
+    await api('/api/clear_logs', {serial: ser});
+    state.devLogs[ser] = [];
+  } else {
+    showToast('Khung này đang trống');
+    return;
+  }
+  state.lastLogSig[slot] = '';
   renderSlotLogs(slot);
+}
+
+async function clearSystemLogs() {
+  await api('/api/clear_logs', {mode: 'system'});
+  state.sysLogs = [];
+  state.lastTickerLine = '';
+  updateQueueTicker();
+  SLOTS.forEach(s => { state.lastLogSig[s] = ''; renderSlotLogs(s); });
+}
+
+function updateQueueTicker() {
+  const box = document.getElementById('queueTicker');
+  const txt = document.getElementById('queueTickerTxt');
+  if (!box || !txt) return;
+  const qLines = state.sysLogs.filter(ln => ln.includes('[Queue]') || ln.includes('[Tab ') || ln.includes('Web UI sẵn sàng'));
+  const latest = qLines.length ? qLines[qLines.length - 1] : '';
+  if (!latest) {
+    box.classList.remove('show');
+    return;
+  }
+  box.classList.add('show');
+  if (state.lastTickerLine !== latest) {
+    state.lastTickerLine = latest;
+    txt.textContent = latest.replace(/\[(Queue)\]\s*/i, '');
+  }
 }
 
 async function pollLogs() {
@@ -890,6 +1354,7 @@ async function pollLogs() {
     const d = await r.json();
     state.sysLogs = d.logs || [];
     state.devLogs = d.device_logs || {};
+    updateQueueTicker();
     const stMap = d.device_status || {};
     SLOTS.forEach(slot => {
       const dev = getSlotDevice(slot);
@@ -909,6 +1374,7 @@ async function pollLogs() {
 }
 
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeZoom(); });
+initSharedVisa();
 buildWorkstations();
 refreshDevices().then(() => { SLOTS.forEach(s => refreshFrame(s, false)); });
 setInterval(pollLogs, 1000);
